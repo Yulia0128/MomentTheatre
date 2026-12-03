@@ -4,6 +4,10 @@ import {LibraryVersions,VERSION_STORES} from './storage-versions.js';
 import {StorageCompute} from './storage-compute.js';
 import {libraryWriteLock} from './storage-lock.js';
 
+const journalErrorName = error => ['QuotaExceededError','SecurityError','TypeError','Error','InvalidStateError','UnknownError','NotSupportedError','AbortError','NS_ERROR_DOM_QUOTA_REACHED'].includes(error?.name) ? error.name : 'OtherError';
+const journalFailure = (operation, error) => ({ at: new Date().toISOString(), operation, name: journalErrorName(error) });
+const estimatedBytes = text => text.length * 2;
+
 export class LibraryStore {
   constructor(scope, indexedDBFactory = globalThis.indexedDB, journalStorage = null, { databaseName = 'shunxi-library', locks = globalThis.navigator?.locks } = {}) {
     this.databaseName = databaseName;
@@ -12,22 +16,58 @@ export class LibraryStore {
     this.writer = id(); this.sequence = 0; this.persistedSequence = 0; this.syncEpoch = 0; this.activeSync = null; this.journalKey = `shunxi:${scope}:pending-input`;
     this.health={kind:'loading',writable:false,issues:[]};
     this.compute=new StorageCompute();
-    try { this.journal = journalStorage || globalThis.localStorage; } catch { this.journal = null; }
+    this.lastJournalFailure = null; this.lastJournalAttempt = null;
+    try { this.journal = journalStorage || globalThis.localStorage; } catch (error) { this.journal = null; this.lastJournalFailure = journalFailure('access', error); }
   }
   checkpoint(state) {
     if(!this.health.writable)throw new Error('资料正在保护性只读，输入未写回。');
     if (this.activeSync) { try { this.activeSync.abort(); } catch { /* Already committed: journal recovers newer input. */ } }
     this.sequence++;
     if (!this.journal) return;
+    const record = this.journalRecord(state);
+    let serialized;
+    try { serialized = JSON.stringify(record); }
+    catch (error) { this.lastJournalFailure = journalFailure('serialize', error); this.lastJournalAttempt = { ...this.lastJournalFailure, estimatedValueBytes: null, ok: false }; throw new Error('即时草稿保存失败，请先复制当前输入或导出备份，检查浏览器存储空间。', { cause: error }); }
+    this.lastJournalAttempt = { at: new Date().toISOString(), estimatedValueBytes: estimatedBytes(serialized), ok: false };
+    try { this.journal.setItem(this.journalKey, serialized); this.lastJournalAttempt.ok = true; }
+    catch (error) { this.lastJournalFailure = journalFailure('write', error); throw new Error('即时草稿保存失败，请先复制当前输入或导出备份，检查浏览器存储空间。', { cause: error }); }
+  }
+  journalRecord(state, sequence = this.sequence) {
     // Confirmed phone appearance lives in IndexedDB. Embedded avatars can exceed
     // localStorage's quota even when both uploads are within their size limit.
     // They are not keystroke drafts, so never duplicate them in this journal.
     const settings = { ...state.settings }; delete settings.phoneAppearance;
-    const record = { writer: this.writer, sequence: this.sequence, revision: this.revision,
+    return { writer: this.writer, sequence, revision: this.revision,
       draft: state.draft, settings: packAvatars(settings, { knownHashes: this.knownAssets, knownUrls: this.knownImages }).data, packedStickerImages: true, retainPhoneAppearance: true, editorDraft: state.editorDraft, scriptDrafts: state.scriptDrafts,
       continuations: state.stories.map(s => ({ id: s.id, continuationDraft: s.continuationDraft, continuationMode: s.continuationMode })) };
-    try { this.journal.setItem(this.journalKey, JSON.stringify(record)); }
-    catch { throw new Error('即时草稿保存失败，请先复制当前输入或导出备份，检查浏览器存储空间。'); }
+  }
+  journalDiagnostic(state) {
+    const report = { format: 'momenttheatre-journal-diagnostic', version: 1, generatedAt: new Date().toISOString(),
+      measurement: 'UTF-16 byte estimate; not exact browser quota', quotaBytes: null,
+      failureHistory: 'current session only', lastFailure: this.lastJournalFailure ? { ...this.lastJournalFailure } : null,
+      lastAttempt: this.lastJournalAttempt ? { ...this.lastJournalAttempt } : null,
+      localStorage: { accessible: Boolean(this.journal), readOk: false, entries: null, estimatedTotalBytes: null, estimatedCurrentJournalBytes: null },
+      pendingJournal: { serializable: false, estimatedValueBytes: null, estimatedEntryBytes: null, estimatedTotalAfterReplacementBytes: null, parts: {} } };
+    let total = 0, current = 0;
+    if (this.journal) try {
+      const count = this.journal.length;
+      if (!Number.isInteger(count)) throw new TypeError();
+      for (let i = 0; i < count; i++) {
+        const key = this.journal.key(i); if (key === null) continue;
+        const value = this.journal.getItem(key); if (value === null) continue;
+        const bytes = estimatedBytes(key) + estimatedBytes(value); total += bytes;
+        if (key === this.journalKey) current = bytes;
+      }
+      Object.assign(report.localStorage, { readOk: true, entries: count, estimatedTotalBytes: total, estimatedCurrentJournalBytes: current });
+    } catch (error) { report.localStorage.errorName = journalErrorName(error); }
+    try {
+      const record = this.journalRecord(state, this.sequence + 1), serialized = JSON.stringify(record);
+      const bytes = estimatedBytes(serialized), entryBytes = bytes + estimatedBytes(this.journalKey);
+      Object.assign(report.pendingJournal, { serializable: true, estimatedValueBytes: bytes, estimatedEntryBytes: entryBytes,
+        estimatedTotalAfterReplacementBytes: report.localStorage.readOk ? total - current + entryBytes : null });
+      for (const key of ['draft','settings','editorDraft','scriptDrafts','continuations']) report.pendingJournal.parts[key] = estimatedBytes(JSON.stringify(record[key]) ?? 'null');
+    } catch (error) { report.pendingJournal.errorName = journalErrorName(error); }
+    return report;
   }
   readCheckpoint() {
     try { return JSON.parse(this.journal?.getItem(this.journalKey) || 'null'); } catch { return null; }

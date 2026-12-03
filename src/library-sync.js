@@ -2,7 +2,7 @@ import {emptyState,normalizeState,clone,id} from './model.js';
 import {canonical,sha256} from './sync-integrity.js';
 import {limitDraftStories} from './draft-retention.js';
 
-export const LOCAL_SETTINGS = ['launcher','launcherEnabled','character','persona','books','bookCharacter','stickerDraft','stickerBatchDraft','autoSync'];
+export const LOCAL_SETTINGS = ['launcher','launcherEnabled','character','persona','books','bookCharacter','stickerDraft','stickerBatchDraft','autoSync','lastStoryCategoryIds','useLastStoryCategories'];
 export const equalSync = (a,b) => canonical(a) === canonical(b);
 export function sharedState(state) {
   const clean = normalizeState(state);

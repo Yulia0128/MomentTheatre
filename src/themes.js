@@ -4,6 +4,7 @@ import { createId } from './id.js';
 import { BUILTIN_THEMES, THEME_ALIASES, RETIRED_THEME_IDS } from './builtin-themes.js';
 import { LEGACY_THEMES } from './legacy-themes.js';
 export { BUILTIN_THEMES, THEME_ALIASES, RETIRED_THEME_IDS };
+export const validReadingSize = size => Number.isInteger(size) && size >= 12 && size <= 24;
 export function resolveLegacyTheme(state, mode, themeId) {
   return state.themes.find(t => t.id === themeId && t.mode === mode) || LEGACY_THEMES.find(t => t.id === themeId && t.mode === mode) || resolveTheme(state, mode, themeId);
 }

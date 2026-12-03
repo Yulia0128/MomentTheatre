@@ -3,11 +3,11 @@ import { phoneAppearance as normalizePhoneAppearance } from './phone-appearance.
 import { normalizeStickers } from './phone-format.js';
 import { DEFAULT_STICKERS } from './default-stickers.js';
 import { normalizeRegexRules } from './preset-regex.js';
-import { captureReadingTheme, resolveTheme, resolveLegacyTheme, validateTheme, BUILTIN_THEMES, THEME_ALIASES, RETIRED_THEME_IDS } from './themes.js';
+import { captureReadingTheme, resolveTheme, resolveLegacyTheme, validateTheme, validReadingSize, BUILTIN_THEMES, THEME_ALIASES, RETIRED_THEME_IDS } from './themes.js';
 
 import { createId } from './id.js';
 
-export const VERSION = '1.2.9';
+export const VERSION = '1.2.10';
 export const normalizeMode = mode => ['prose', 'phone', 'html'].includes(mode) ? mode : 'prose';
 export const modeLabel = mode => ({ prose: '正文', phone: '小手机', html: 'HTML' }[mode] || '正文');
 export const SCHEMA = 1;
@@ -30,18 +30,27 @@ export function newStory({ title, prompt, mode, themeId, snapshot }) {
     themeId, snapshot: clone(snapshot), chapters: [], categoryIds: [], tags: [], saved: false,
     continuationDraft: '', continuationMode: mode === 'html' ? '' : normalizeMode(mode), summaries: [], createdAt: Date.now(), updatedAt: Date.now() };
 }
-export function appendChapter(story, { content, instruction = '', complete = true, mode = story.mode, themeId = story.themeId, readingTheme = null, phoneAppearance, stickerSnapshot = [], wordCount = 0, targetWords = 0, messageCount = 0, targetMessages = 0, sourceContent = '', readingRegex = [] }) {
+export function appendChapter(story, { content, instruction = '', complete = true, mode = story.mode, themeId = story.themeId, readingTheme = null, readingFontSize, phoneAppearance, stickerSnapshot = [], wordCount = 0, targetWords = 0, messageCount = 0, targetMessages = 0, sourceContent = '', readingRegex = [] }) {
   if (!text(content).trim() && !text(sourceContent).trim()) throw new Error('没有可保存的生成内容。');
   if ((story.mode === 'html' || mode === 'html') && (story.mode !== 'html' || mode !== 'html' || story.chapters.length)) throw new Error('HTML 作品独立保存，不支持续写或混合章节。');
   const last = story.chapters.at(-1);
   if (last && !last.complete) throw new Error('请先整理未完成的最后一节，再继续续写。');
   story.chapters.push({ id: id(), content: text(content), sourceContent: text(sourceContent), readingRegex: normalizeRegexRules(readingRegex), stickerSnapshot: normalizeStickers(stickerSnapshot), instruction: text(instruction), complete, mode, themeId, readingTheme: mode !== 'html' && readingTheme ? captureReadingTheme(readingTheme, mode) : null, ...(mode === 'phone' && phoneAppearance !== undefined ? { phoneAppearance: normalizePhoneAppearance(phoneAppearance) } : {}), wordCount, targetWords, messageCount, targetMessages, createdAt: Date.now() });
   story.continuationMode = mode === 'html' ? '' : mode;
+  if (mode !== 'html' && validReadingSize(readingFontSize)) story.chapters.at(-1).readingFontSize = readingFontSize;
   story.updatedAt = Date.now();
   return story;
 }
 export function invalidateSummaries(story, chapterIndex) {
   story.summaries = (story.summaries || []).filter(s => s.through <= chapterIndex);
+}
+export function singleChapterStory(story, chapterIndex, title) {
+  const chapter = story.chapters[chapterIndex];
+  if (!chapter) throw new Error('所选章节已不存在。');
+  const copy = newStory({ title, prompt: story.prompt,
+    mode: chapter.mode || story.mode, themeId: chapter.themeId || story.themeId, snapshot: story.snapshot });
+  copy.chapters = [{ ...clone(chapter), id: id() }];
+  return copy;
 }
 export function removeCategory(state, categoryId) {
   state.categories = state.categories.filter(c => c.id !== categoryId);
@@ -70,6 +79,9 @@ export function normalizeState(raw) {
   if (Object.hasOwn(s, 'autoTopUp')) state.settings.autoTopUp = s.autoTopUp !== false;
   if (Object.hasOwn(s, 'maxAutoTopUps')) state.settings.maxAutoTopUps = Math.floor(clamp(s.maxAutoTopUps, 1, 50, 2));
   for (const key of ['storyTagCatalog','scriptTagCatalog']) if (Object.hasOwn(s,key)) state.settings[key] = strings(s[key],10000);
+  for (const key of ['proseFontSize', 'phoneFontSize']) if (validReadingSize(s[key])) state.settings[key] = s[key];
+  if (Object.hasOwn(s, 'useLastStoryCategories')) state.settings.useLastStoryCategories = s.useLastStoryCategories === true;
+  if (Object.hasOwn(s, 'lastStoryCategoryIds')) state.settings.lastStoryCategoryIds = strings(s.lastStoryCategoryIds);
   // Optional on legacy states: adding defaults would invalidate old sync snapshots.
   if (Object.hasOwn(s, 'phoneAppearance')) state.settings.phoneAppearance = normalizePhoneAppearance(s.phoneAppearance);
   for (const key of ['endpoint', 'model', 'character', 'persona', 'preset', 'proseTheme', 'phoneTheme']) state.settings[key] = text(s[key], 2000) || DEFAULT_SETTINGS[key];
@@ -141,6 +153,7 @@ export function normalizeState(raw) {
     const key = safeId(s.id); assert(!storyIds.has(key), '番外标识重复。'); storyIds.add(key);
     const chapters = list(s.chapters, 2000, '章节').map(c => ({ id: safeId(c.id), content: text(c.content), sourceContent: text(c.sourceContent), readingRegex: normalizeRegexRules(c.readingRegex), stickerSnapshot: normalizeStickers(c.stickerSnapshot), instruction: text(c.instruction), complete: c.complete !== false,
       ...(Object.hasOwn(c, 'phoneAppearance') ? { phoneAppearance: normalizePhoneAppearance(c.phoneAppearance) } : {}),
+      ...(normalizeMode(c.mode || s.mode) !== 'html' && validReadingSize(c.readingFontSize) ? { readingFontSize: c.readingFontSize } : {}),
       mode: normalizeMode(c.mode || s.mode), themeId: text(c.themeId || s.themeId, 100), wordCount: Number(c.wordCount) || 0, targetWords: Number(c.targetWords) || 0,
       readingTheme: normalizeMode(c.mode || s.mode) === 'html' ? null : captureReadingTheme(c.readingTheme || (raw.themeCatalogVersion === 1 ? resolveTheme : resolveLegacyTheme)(state, normalizeMode(c.mode || s.mode), c.themeId || s.themeId), normalizeMode(c.mode || s.mode)),
       messageCount: Number(c.messageCount) || 0, targetMessages: Number(c.targetMessages) || 0, createdAt: Number(c.createdAt) || Date.now() }));

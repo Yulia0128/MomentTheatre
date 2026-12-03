@@ -4,6 +4,7 @@ import { mountExtensionPanel } from './extension-panel.js';
 import { mountWandEntry } from './wand-entry.js';
 import { normalizeRegexRules } from './preset-regex.js';
 import { readBaiBaiMemory } from './baibai-memory.js';
+import { readHoraeMemory } from './horae-memory.js';
 
 export function normalizeEndpoint(value) {
   let url;
@@ -22,10 +23,29 @@ function independentConnection(endpoint, key) {
   return { custom_url: url, secret_id: 'shunxi-use-explicit-header',
     custom_include_headers: JSON.stringify({ Authorization: key ? `Bearer ${key}` : '' }) };
 }
+// Chat Completion preset keys and defaults from SillyTavern 1.18.0 openai.js.
+// A saved preset may predate these fields. Use the defaults at request time
+// so the active native preset cannot supply its reasoning or sampling values.
+const presetRequestDefaults = {
+  temperature: 1,
+  top_p: 1,
+  frequency_penalty: 0,
+  presence_penalty: 0,
+  top_k: 0,
+  top_a: 0,
+  min_p: 0,
+  repetition_penalty: 1,
+  show_thoughts: true,
+  reasoning_effort: 'auto',
+  verbosity: 'auto',
+  seed: -1,
+};
+
 function presetSnapshot(preset) {
   if (!preset) return null;
   const output = {};
-  for (const key of ['prompts', 'prompt_order', 'temperature', 'top_p', 'frequency_penalty', 'presence_penalty', 'openai_max_tokens']) if (preset[key] !== undefined) output[key] = clone(preset[key]);
+  const keys = ['prompts', 'prompt_order', 'openai_max_tokens', ...Object.keys(presetRequestDefaults)];
+  for (const key of keys) if (preset[key] !== undefined) output[key] = clone(preset[key]);
   return output;
 }
 export function presetOrder(preset, characterIndex) {
@@ -173,7 +193,14 @@ export class TavernHost {
     if (!data?.entries) throw new Error(`世界书「${name}」读取失败。`);
     return { name, entries: Object.entries(data.entries).map(([key,e]) => ({ id: key, name: e.comment || `条目 ${e.uid ?? key}`, content: e.content || '', enabled: !e.disable })) };
   }
-  async snapshot(settings) {
+  presetForOperation(settings, characterIndex = this.getContext().characterId) {
+    const manager = this.getContext().getPresetManager?.('openai');
+    const presetName = settings.preset === '__none__' ? '' : settings.preset || manager?.getSelectedPresetName() || '';
+    const preset = presetName ? manager?.getCompletionPresetByName(presetName) : null;
+    if (presetName && !preset) throw new Error('无法读取所选 Chat Completion 预设。请刷新资料或选择不采用预设。');
+    return { presetName, preset: applyPresetOverrides(preset, settings.presetOverrides?.[presetName], characterIndex) };
+  }
+  async snapshot(settings, operationPreset = this.presetForOperation(settings)) {
     const c = this.getContext();
     const characterIndex = c.characterId == null ? NaN : Number(c.characterId);
     if (!Number.isInteger(characterIndex) || characterIndex < 0 || !c.characters[characterIndex]) throw new Error('酒馆当前没有打开角色聊天。');
@@ -203,14 +230,10 @@ export class TavernHost {
       }
       books.push({ name, entries });
     }
-    const manager = latest.getPresetManager?.('openai');
-    const presetName = settings.preset === '__none__' ? '' : settings.preset || manager?.getSelectedPresetName();
-    const preset = presetName ? manager?.getCompletionPresetByName(presetName) : null;
-    if (presetName && !preset) throw new Error('无法读取所选 Chat Completion 预设。请刷新资料或选择不采用预设。');
     if (settings.readContext && this.isMainBusy()) throw new Error('正文正在生成。请关闭读取正文上下文，或等待这一条正文完成后再取材。');
     const context = settings.readContext ? (latest.chat || []).filter(m => !m.is_system && typeof m.mes === 'string').slice(-settings.contextCount)
       .map(m => ({ role: m.is_user ? 'user' : 'assistant', content: m.mes })) : [];
-    return { character, characterKey:avatar, characterRegex:normalizeRegexRules(d.extensions?.regex_scripts), characterIndex, persona, books, presetName: presetName || '', preset: applyPresetOverrides(preset, settings.presetOverrides?.[presetName], characterIndex), context, capturedAt: Date.now() };
+    return { character, characterKey:avatar, characterRegex:normalizeRegexRules(d.extensions?.regex_scripts), characterIndex, persona, books, ...operationPreset, context, capturedAt: Date.now() };
   }
   isMainBusy() {
     // Core truth also clears stale start events from commands / aborted preparation.
@@ -220,9 +243,9 @@ export class TavernHost {
   async generate({ messages, settings, snapshot, signal, onChunk }) {
     const c = this.getContext(), Service = c.ChatCompletionService;
     if (!Service?.sendRequest || !Service?.presetToGeneratePayload) throw new Error('当前酒馆缺少 ChatCompletionService，请使用 SillyTavern 1.15.0～1.18.x。');
-    const memory = readBaiBaiMemory();
-    if (memory) {
-      messages = [memory, ...messages];
+    const memories = [readBaiBaiMemory(), readHoraeMemory()].filter(Boolean);
+    if (memories.length) {
+      messages = [...memories, ...messages];
       if (messages.reduce((size, message) => size + message.content.length, 0) > 1000000) throw new Error('请求输入超过一百万字符的保护上限。');
     }
     let payload;
@@ -235,7 +258,8 @@ export class TavernHost {
     } else {
       if (this.isMainBusy()) throw new Error('正文正在生成。跟随主 API 模式需等待正文结束，或改用独立 API。');
       if (c.mainApi !== 'openai') throw new Error('基础版跟随模式目前支持酒馆 Chat Completion 连接。其他连接类型请先使用独立 OpenAI 兼容 API。');
-      payload = await Service.presetToGeneratePayload(snapshot?.preset || {}, {}, {
+      const requestPreset = snapshot?.preset ? { ...presetRequestDefaults, ...snapshot.preset } : {};
+      payload = await Service.presetToGeneratePayload(requestPreset, {}, {
         messages, model: c.getChatCompletionModel(c.chatCompletionSettings), max_tokens: settings.maxTokens, stream: settings.stream !== false,
       });
     }
