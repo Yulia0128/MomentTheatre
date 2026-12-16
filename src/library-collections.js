@@ -33,7 +33,11 @@ export function categoryPatch(state, operation, values, name = '', newId = '') {
     return {categories:state.categories.map(c => selected.has(c.id) ? {...c,name} : c)};
   }
   if (operation !== 'delete') throw Error('分类操作无效。');
-  return {categories:state.categories.filter(c => !selected.has(c.id)),stories:state.stories.map(story => story.categoryIds.some(key => selected.has(key)) ? {...story,categoryIds:story.categoryIds.filter(key => !selected.has(key)),updatedAt:Date.now()} : story)};
+  const patch = {categories:state.categories.filter(c => !selected.has(c.id)),stories:state.stories.map(story => story.categoryIds.some(key => selected.has(key)) ? {...story,categoryIds:story.categoryIds.filter(key => !selected.has(key)),updatedAt:Date.now()} : story)};
+  if (state.settings.lastStoryCategoryIds?.some(key => selected.has(key))) {
+    patch.settings = { ...state.settings, lastStoryCategoryIds: state.settings.lastStoryCategoryIds.filter(key => !selected.has(key)) };
+  }
+  return patch;
 }
 export function deleteCollectionPatch(state, scope, ids, visibleIds) {
   tagField(scope); // Validate the scope before reading or writing collections.

@@ -4,6 +4,7 @@ import { builtInSticker, STICKER_URLS, phoneIcon, virtualMap } from './phone-ass
 import { PHONE_CSS } from './phone-style.js';
 import { PROSE_CSS } from './prose.js';
 import { compileThemeCss } from './theme-css.js';
+import { validReadingSize } from './themes.js';
 import { renderRegexProse } from './preset-regex.js';
 import { emptyProseIssue, originalProse } from './prose-diagnostics.js';
 export const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -88,7 +89,10 @@ export function renderReader(story, theme, chapterIndex = null, themeForChapter 
       }
     }
     const heading = mode === 'phone' ? '' : index === firstProse ? `<h1 class="prose-title">${escapeHtml(story.title)}</h1>` : '';
-    return `<section class="chapter ${mode === 'phone' ? 'phone-chapter' : 'prose-chapter'}" data-chapter="${n}" style="${escapeHtml(vars)}"><style>${compiled.fonts}\n@scope ([data-chapter="${n}"]) { ${compiled.css} ${builtinProse ? '.prose-chapter{max-width:none!important;width:100%}' : ''} ${mode === 'prose' ? '.prose-chapter,.paragraph{font-size:14px!important}.prose-title{font-size:26px!important}' : ''} }</style>${heading}${content}</section>`;
+    // A user-selected size takes precedence over the theme, including its important rules.
+    const sizeTargets = mode === 'phone' ? '.bubble,.group-event,.voice-transcript,.call-record,.retract-notice,.retract-original,.transfer-note,.image-description>span,.location-caption strong,.share-card>strong,.share-description' : '.paragraph,.preset-markup';
+    const sizeCss = validReadingSize(chapter.readingFontSize) ? `@layer shunxi-reading-size{[data-chapter="${n}"] :is(${sizeTargets}){font-size:${chapter.readingFontSize}px!important}}` : '';
+    return `<section class="chapter ${mode === 'phone' ? 'phone-chapter' : 'prose-chapter'}" data-chapter="${n}" style="${escapeHtml(vars)}"><style>${compiled.fonts}\n@scope ([data-chapter="${n}"]) { ${compiled.css} ${builtinProse ? '.prose-chapter{max-width:none!important;width:100%}' : ''} ${mode === 'prose' ? '.prose-chapter,.paragraph{font-size:14px!important}.prose-title{font-size:26px!important}' : ''} }\n${sizeCss}</style>${heading}${content}</section>`;
   }).join('');
   // Static prose stays inert; scripted cards get only the trusted resize/error bridge.
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; ${cards ? `script-src 'nonce-${nonce}'; frame-src about:; ` : ''}style-src 'unsafe-inline'; img-src https: http: data:; font-src https: http: data:; base-uri 'none'; form-action 'none'">${cards ? `<meta name="shunxi-reader" content="${nonce}">` : ''}<title>${escapeHtml(story.title)}</title><style>

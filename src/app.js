@@ -22,7 +22,8 @@ import { defaultRegexSelection, selectedRegexRules, transformProse } from './pre
 import { generateTitle } from './story-title.js';
 import { parsePhoneReport, serializePhone, safeStickerUrl, editablePhoneText, savePhoneEdit, phoneSourceBlock, captureStickerSnapshot } from './phone-format.js';
 import { PROSE_PREVIEW_TITLE, PROSE_PREVIEW_CONTENT } from './theme-preview.js';
-import { VERSION, modeLabel, clone, id, newStory, appendChapter, invalidateSummaries, filterStories, normalizeState } from './model.js';
+import { VERSION, modeLabel, clone, id, newStory, singleChapterStory, appendChapter, invalidateSummaries, filterStories, normalizeState } from './model.js';
+import { TavernStore, tavernState } from './tavern-store.js';
 import { LibraryStore } from './storage.js';
 import { LibraryLocation } from './library-location.js';
 import { BUILTIN_THEMES, validateTheme, resolveTheme, captureReadingTheme, resolveChapterTheme, removeImportedTheme } from './themes.js';
@@ -140,7 +141,8 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
   const header = el('header', { class: 'topbar' }, el('div', { class: 'brand' }, mobius(), el('span', {}, '瞬息')), nav,
     el('div', { class: 'window-actions' }, themeButton, button(windowIcon('minimize'), () => dialog.close(), { class: 'icon-button', 'aria-label': '收起瞬息，生成继续' })));
   dialog.append(header);
-  dialog.append(status, protection, content);
+  const trialStatus = el('div', { class: 'status', role: 'status' });
+  dialog.append(status, protection, trialStatus, content);
   // A slotted light-DOM button is discoverable by document selectors/hit testing.
   // Collectors may move this one node; they never move the actual dialog or its styles.
   const removeLauncherStyle = installLauncherStyle(document);
@@ -212,7 +214,8 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
     state.errors.unshift(entry); state.errors = state.errors.slice(0, 50);
     if (task) generationError = entry;
     clearTimeout(noticeTimer); status.textContent = ''; status.dataset.error = 'false';
-    if(store.health.writable)Promise.resolve(imageCommit).catch(() => {}).then(() => store.save(state)).catch(() => {});
+    if(store.tavern) { status.textContent = entry.message; refreshTrialStatus(); }
+    else if(store.health.writable && !restoringBackup)Promise.resolve(imageCommit).catch(() => {}).then(() => store.save(state)).catch(() => {});
     const list = shadow.querySelector('.error-list'); if (list) list.replaceChildren(...errorRows());
   }
   async function persist(overrides = null) {
@@ -221,7 +224,9 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
     if(!store.health.writable)throw new Error('资料正在保护性只读，未保存或同步。');
     while (imageCommit) await imageCommit;
     clearTimeout(saveTimer); saveTimer = null; saveAgain = false;
-    inputDirty=true;const savingVersion=inputVersion;store.checkpoint(state);
+    inputDirty=true;const savingVersion=inputVersion;
+    try { store.checkpoint(state); }
+    catch (error) { if (!store.lastJournalFailure || !store.health.writable) throw error; }
     const retained = limitDraftStories(overrides ? { ...state, ...overrides } : state);
     const keep = new Set(retained.stories.map(story => story.id));
     const removed = new Set(state.stories.filter(story => !keep.has(story.id)).map(story => story.id));
@@ -235,10 +240,12 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
       state.stories = state.stories.filter(story => !removed.has(story.id));
     }
     if(inputVersion===savingVersion)inputDirty=false;
+    store.onStatus?.();
   }
   function scheduleSave() {
     if (!ready || disposed || restoringBackup || !store.health.writable) return;
     inputDirty=true;inputVersion++;
+    store.onStatus?.();
     autoSync?.changed();
     try { if (!imageCommit) store.checkpoint(state); } catch (error) { report(error, '保存'); }
     clearTimeout(saveTimer); saveTimer = setTimeout(() => saveWhenIdle().catch(report), 1000);
@@ -264,7 +271,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
     for (const menu of [...openDropdowns]) setDropdownOpen(menu, false);
     renderNav();
     const story = current();
-    const signature = tab === 'generate' ? JSON.stringify([storyId, story?.updatedAt, story?.title, story?.chapters.length, chapterIndex, editing, Boolean(task), generationError, state.draft.mode]) : tab === 'themes' ? JSON.stringify([state.settings.proseTheme, state.settings.phoneTheme, state.themes, state.settings.phoneAppearance, catalog.currentCharacter]) : '';
+    const signature = tab === 'generate' ? JSON.stringify([storyId, story?.updatedAt, story?.title, story?.chapters.length, chapterIndex, editing, Boolean(task), generationError, state.draft.mode]) : tab === 'themes' ? JSON.stringify([state.settings.proseTheme, state.settings.phoneTheme, state.settings.proseFontSize, state.settings.phoneFontSize, state.themes, state.settings.phoneAppearance, catalog.currentCharacter]) : '';
     let entry = panes.get(tab);
     if (!switching || !entry || entry.signature !== signature || !['generate','themes'].includes(tab)) {
       const page = tab === 'generate' ? generationPage() : tab === 'scripts' ? scriptsPage() : tab === 'library' ? libraryPage() : tab === 'themes' ? themesPage() : settingsPage();
@@ -280,6 +287,14 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
   function applyReadOnly(){
     const locked=ready&&store.health.writable===false;
     protection.hidden=!locked;
+    if(locked && store.tavern && !protection.children.length) protection.append('酒馆测试库 · 只读 ',
+      store.health.kind === 'reader' ? button('接手编辑', takeOver, {class:'text-button'}) : null,
+      store.health.kind === 'reader' ? button('备份测试库', () => {
+        try { download(libraryBackup(state), '瞬息-酒馆测试库.zip', 'application/zip'); }
+        catch (error) { report(error); }
+      }, {class:'text-button'}) : null,
+      button('重新读取', () => initialize(false, false, 'reader'), {class:'text-button'}),
+      button('打开浏览器资料', () => initialize(false, false, 'browser'), {class:'text-button'}));
     if(locked&&!protection.children.length)protection.append(el('span',{},'资料完整性检查未通过，当前仅供阅读；保存、同步和完整备份已暂停。'),
       button('复制诊断',()=>copyLibraryDiagnostic(store.diagnostic()),{class:'text-button'}),
       button('重新检查',()=>initialize(),{class:'text-button'}),
@@ -288,7 +303,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
     if(!locked)protection.replaceChildren();
     if(!locked)return;
     for(const control of shadow.querySelectorAll('input,textarea,select,button')){
-      if(control.matches('.tabs button,.story-title,.chapter-buttons button,.reading-toggle,.library-protection button,textarea[readonly]')||['收起瞬息，生成继续','关闭'].includes(control.getAttribute('aria-label'))||['关闭','取消','复制'].includes(control.textContent.trim()))continue;
+      if(control.matches('.tabs button,.story-title,.chapter-buttons button,.reading-toggle,.library-protection button,.storage-diagnostic,textarea[readonly]')||['收起瞬息，生成继续','关闭'].includes(control.getAttribute('aria-label'))||['关闭','取消','复制'].includes(control.textContent.trim()))continue;
       control.disabled=true;
     }
   }
@@ -480,6 +495,8 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
     task = generation; launcher.classList.remove('complete'); launcher.classList.add('busy'); render();
     host.onMainConflict = () => { generation.conflict = true; controller.abort(); };
     try {
+      if (store.tavern) await store.assertCurrent();
+      const operationPreset = host.presetForOperation(settings, previousStory?.snapshot?.characterIndex);
       if (!previousStory && host.characterSources) {
         const detail = await host.characterSources(); syncCharacterBooks(state.settings, detail);
         settings.books = [...state.settings.books]; settings.bookCharacter = detail.key;
@@ -487,10 +504,10 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
       await persist();
       readingTheme = mode === 'html' ? null : captureReadingTheme(resolveTheme(state, mode, settings[mode === 'phone' ? 'phoneTheme' : 'proseTheme']), mode);
       if (readingTheme && !preview) readerAssets.prepare(renderReader(sampleStory(mode), readingTheme, 0)).catch(() => {});
-      const snapshot = previousStory?.snapshot || await host.snapshot(settings);
+      const snapshot = previousStory?.snapshot ? { ...previousStory.snapshot, ...operationPreset } : await host.snapshot(settings, operationPreset);
       generation.readingRegex = unfinished?.readingRegex || [];
       if ((mode === 'prose' || mode === 'html') && !unfinished) {
-        try { generation.readingRegex = selectedRegexRules(await host.presetRegexDetail(settings.preset), settings); if (mode === 'html') snapshot.htmlFiltersCaptured = true; }
+        try { generation.readingRegex = selectedRegexRules(await host.presetRegexDetail(operationPreset.presetName || '__none__'), settings); if (mode === 'html') snapshot.htmlFiltersCaptured = true; }
         catch (error) { report(error, '读取预设正则'); }
         if (mode === 'prose' && snapshot.characterKey) generation.readingRegex.push(...selectedRegexRules({ key:snapshot.characterKey, rules:snapshot.characterRegex || [] }, settings, 'regexCharacters')); 
       }
@@ -517,7 +534,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
       } });
       if (controller.signal.aborted) throw new DOMException('已停止', 'AbortError');
       if (unfinished) { Object.assign(unfinished, result, { sourceContent: generation.sourceContent || unfinished.sourceContent }); invalidateSummaries(generation.story, generation.story.chapters.length - 1); generation.story.updatedAt = Date.now(); }
-      else appendChapter(generation.story, { ...result, readingRegex: generation.readingRegex, instruction: generation.instruction, mode, phoneAppearance: appearance, themeId: readingTheme?.id || '', readingTheme });
+      else appendChapter(generation.story, { ...result, readingRegex: generation.readingRegex, instruction: generation.instruction, mode, phoneAppearance: appearance, themeId: readingTheme?.id || '', readingTheme, readingFontSize: settings[mode + 'FontSize'] });
       if (result.content.trim()) generation.story.summaries.push(...(result.summaries || []));
       generation.appended = true;
       if (result.title && needsTitle) generation.story.title = result.title;
@@ -541,9 +558,9 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
       else notify(`本节已生成 · ${result.actual}${result.unit}${result.rounds ? ` · 自动补写 ${result.rounds} 轮` : ''}`);
     } catch (error) {
       if (controller.signal.aborted) await new Promise(resolve=>setTimeout(resolve,0));
-      if (!generation.appended && generation.story && (generation.partial.trim() || generation.sourceContent?.trim())) {
+      if (generation.stage !== '读取资料' && !generation.appended && generation.story && (generation.partial.trim() || generation.sourceContent?.trim())) {
         const retainedContent = generation.partial || (mode === 'html' ? generation.sourceContent : splitSummaryReply(generation.sourceContent).body);
-        try { if (unfinished) { unfinished.content = retainedContent; unfinished.sourceContent = generation.sourceContent || unfinished.sourceContent; if (mode === 'phone') unfinished.stickerSnapshot = captureStickerSnapshot(unfinished.content, settings.stickers, { character: generation.story.snapshot?.character?.name, persona: generation.story.snapshot?.persona?.name }); unfinished.complete = false; invalidateSummaries(generation.story, generation.story.chapters.length - 1); generation.story.updatedAt = Date.now(); } else appendChapter(generation.story, { content: retainedContent, sourceContent: generation.sourceContent, stickerSnapshot: mode === 'phone' ? captureStickerSnapshot(retainedContent, settings.stickers, { character: generation.story.snapshot?.character?.name, persona: generation.story.snapshot?.persona?.name }) : [], readingRegex: generation.readingRegex, instruction: generation.instruction, complete: false, mode, phoneAppearance: appearance, targetWords: mode === 'prose' ? settings.words : 0, targetMessages: mode === 'phone' ? settings.targetMessages : 0, themeId: readingTheme?.id || '', readingTheme }); chapterIndex = generation.story.chapters.length - 1; await persist(); }
+        try { if (unfinished) { unfinished.content = retainedContent; unfinished.sourceContent = generation.sourceContent || unfinished.sourceContent; if (mode === 'phone') unfinished.stickerSnapshot = captureStickerSnapshot(unfinished.content, settings.stickers, { character: generation.story.snapshot?.character?.name, persona: generation.story.snapshot?.persona?.name }); unfinished.complete = false; invalidateSummaries(generation.story, generation.story.chapters.length - 1); generation.story.updatedAt = Date.now(); } else appendChapter(generation.story, { content: retainedContent, sourceContent: generation.sourceContent, stickerSnapshot: mode === 'phone' ? captureStickerSnapshot(retainedContent, settings.stickers, { character: generation.story.snapshot?.character?.name, persona: generation.story.snapshot?.persona?.name }) : [], readingRegex: generation.readingRegex, instruction: generation.instruction, complete: false, mode, phoneAppearance: appearance, targetWords: mode === 'prose' ? settings.words : 0, targetMessages: mode === 'phone' ? settings.targetMessages : 0, themeId: readingTheme?.id || '', readingTheme, readingFontSize: settings[mode + 'FontSize'] }); chapterIndex = generation.story.chapters.length - 1; await persist(); }
         catch (saveError) { report(saveError, '保存资料'); }
       }
       if (!continuing && generation.story && generation.story.chapters.length === 0) {
@@ -551,7 +568,8 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
         storyId = null;
         await persist().catch(error => report(error, '保存'));
       }
-      if (controller.signal.aborted) notify(mode === 'html' ? 'HTML 生成已停止。已收到的代码已保留，可编辑补全或重新生成。' : generation.appended ? '已停止，本节已保存。' : generation.conflict ? '正文开始生成，已停止跟随模式的番外；已收到的内容保留为草稿。' : '已停止。收到的内容已保留；请编辑并标记本节完成后再续写。');
+      if (store.tavern && store.failed) refreshTrialStatus();
+      else if (controller.signal.aborted) notify(mode === 'html' ? 'HTML 生成已停止。已收到的代码已保留，可编辑补全或重新生成。' : generation.appended ? '已停止，本节已保存。' : generation.conflict ? '正文开始生成，已停止跟随模式的番外；已收到的内容保留为草稿。' : '已停止。收到的内容已保留；请编辑并标记本节完成后再续写。');
       else report(error, generation.stage);
     } finally { task = null; host.onMainConflict = null; launcher.classList.remove('busy'); render(); }
   }
@@ -574,6 +592,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
     input.focus();
   }
   function confirm(title, message, submit) {
+    if (store.tavern && (title.startsWith('删除') || title === '恢复备份')) message += ' 此操作将影响同账号的酒馆测试副本，原浏览器资料不变。';
     let pop, saving = false;
     const error = el('p', { class: 'form-error', role: 'alert', hidden: true });
     pop = popup(title, el('div', {}, el('p', {}, message), error), [button('取消', () => pop.close()), button('确认', () => action(async () => {
@@ -691,9 +710,36 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
     }), button('全选', () => { for (const row of rows()) selected.add(row.id); draw(); remove.disabled = !selected.size; }), remove, button('关闭', () => pop.close())]);
   }
   function organize(story) {
+    let selectedIndex = story.id === storyId ? Math.min(chapterIndex, story.chapters.length - 1) : 0;
+    let single = false, suggestedTitle = story.title;
+    const titleForSelection = () => {
+      if (!single) return story.title;
+      const suffix = ' · 第 ' + (selectedIndex + 1) + ' 节';
+      return story.title.slice(0, 120 - suffix.length) + suffix;
+    };
     const title = el('input', { value: story.title, maxlength: 120 });
+    const refreshTitle = () => {
+      const next = titleForSelection();
+      if (!title.value.trim() || title.value === suggestedTitle) title.value = next;
+      suggestedTitle = next;
+    };
+    let range = null;
+    if (story.chapters.length > 1) {
+      const chapterSelect = el('select', { 'aria-label': '选择章节', onChange: e => { selectedIndex = Number(e.target.value); refreshTitle(); } },
+        story.chapters.map((ch, i) => el('option', { value: i }, '第 ' + (i + 1) + ' 节 · ' + modeLabel(ch.mode || story.mode))));
+      chapterSelect.value = String(selectedIndex); chapterSelect.hidden = true;
+      const scope = el('select', { 'aria-label': '保存范围', onChange: e => { single = e.target.value === 'single'; chapterSelect.hidden = !single; refreshTitle(); } },
+        el('option', { value: 'all' }, '整篇'), el('option', { value: 'single' }, '单独一节'));
+      range = el('div', { class: 'field' }, el('span', { class: 'field-label' }, '保存范围'), el('div', { class: 'save-range' }, scope, chapterSelect));
+    }
     const tags = el('input', { value: story.tags.join('，'), placeholder: '用逗号分隔，如：现代，甜，已完结' });
-    const categorySet = new Set(story.categoryIds);
+    const lastCategories = (state.settings.lastStoryCategoryIds || []).filter(key => state.categories.some(c => c.id === key));
+    const initialCategories = enabled => !story.saved && enabled && state.settings.lastStoryCategoryIds ? lastCategories : story.categoryIds;
+    let categorySet = new Set(initialCategories(state.settings.useLastStoryCategories)), categoriesEdited = false;
+    const remember = el('input', { type: 'checkbox', checked: state.settings.useLastStoryCategories === true, onChange: () => {
+      if (!categoriesEdited) categorySet = new Set(initialCategories(remember.checked));
+      paintCategories();
+    } });
     const names = () => state.categories.filter(c => categorySet.has(c.id)).map(c => c.name).join('、') || '未分类';
     const choices = dropdown('分类（多选）', names(), 'category-dropdown');
     const optionList = el('div', { class: 'category-options' });
@@ -703,6 +749,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
       const query = search.value.trim().toLocaleLowerCase();
       const visible = state.categories.filter(c => c.name.toLocaleLowerCase().includes(query));
       optionList.replaceChildren(...visible.map(c => choiceRow(el('input', { type:'checkbox', checked:categorySet.has(c.id), 'aria-label':'归入' + c.name, onChange:e => {
+        categoriesEdited = true;
         if (e.target.checked) categorySet.add(c.id); else categorySet.delete(c.id);
         choices.caption.textContent = names(); choices.caption.title = names();
       } }), c.name)));
@@ -710,29 +757,35 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
       choices.caption.textContent = names(); choices.caption.title = names();
     };
     choices.panel.append(search, optionList, el('div', {class:'category-create-row'}, empty, button('新建分类', () => addCategory(created => {
-      categorySet.add(created.id); search.value = ''; paintCategories(); setDropdownOpen(choices.menu, true);
+      categoriesEdited = true; categorySet.add(created.id); search.value = ''; paintCategories(); setDropdownOpen(choices.menu, true);
     }), {class:'text-button'})));
     paintCategories();
     let pop,saving=false;
+    const selectedStory = () => single ? singleChapterStory(story, selectedIndex, title.value.trim() || suggestedTitle) : { ...story, title: title.value.trim() || suggestedTitle };
     const saveStory=button('保存',()=>action(async()=>{
-      const updated={...story,title:title.value.trim()||story.title,tags:parseTags(tags.value),categoryIds:[...categorySet],saved:true,updatedAt:Date.now()};
+      const updated={...selectedStory(),tags:parseTags(tags.value),categoryIds:[...categorySet],saved:true,updatedAt:Date.now()};
       const controls=[...pop.querySelectorAll('input,textarea,select,button')].map(control=>[control,control.disabled]);
       saving=true;for(const [control] of controls)control.disabled=true;saveStory.textContent='保存中…';
       try{
         await new Promise(resolve=>setTimeout(resolve,0));
-        await commitLibrary(s => ({stories:s.stories.map(item=>item.id===updated.id?updated:item),settings:catalogSettings(s,'stories',updated.tags)}));
+        await commitLibrary(s => ({
+          stories: single ? [updated, ...s.stories] : s.stories.map(item => item.id === updated.id ? updated : item),
+          settings: { ...catalogSettings(s, 'stories', updated.tags), useLastStoryCategories: remember.checked, lastStoryCategoryIds: updated.categoryIds.slice() }
+        }));
         const titleChanged=updated.title!==story.title;
-        Object.assign(story,updated);state.stories=state.stories.map(item=>item.id===story.id?story:item);
+        if (!single) { Object.assign(story,updated);state.stories=state.stories.map(item=>item.id===story.id?story:item); }
         pop.close();
         // Collection metadata does not change the reading document. Keep its
         // connected iframe, scroll and scripts unless the title actually changed.
-        if(tab!=='generate'||storyId!==story.id||titleChanged)render();
+        if(tab!=='generate'||storyId!==story.id||(!single && titleChanged))render();
         notify('已保存到收藏。');
       }finally{saving=false;for(const [control,disabled] of controls)control.disabled=disabled;saveStory.textContent='保存';if(!store.health.writable)applyReadOnly();}
     }),{class:'primary'});
-    pop = popup('保存番外', el('div', {}, label(story.chapters.every(ch => (ch.mode || story.mode) === 'phone') ? '收藏名称' : '标题', title), el('div', { class: 'field' }, el('span', { class: 'field-label' }, '分类'), choices.menu), tagEditor('stories', tags)), [button('取消', () => pop.close()),saveStory]);
+    const categoryHeader = el('div', { class: 'save-category-heading' }, el('span', { class: 'field-label' }, '分类'),
+      el('label', { class: 'check-row' }, remember, '使用上次分类'));
+    pop = popup('保存番外', el('div', {}, range, label(story.chapters.every(ch => (ch.mode || story.mode) === 'phone') ? '收藏名称' : '标题', title), el('div', { class: 'field' }, categoryHeader, choices.menu), tagEditor('stories', tags)), [button('取消', () => pop.close()),saveStory]);
     pop.addEventListener('cancel',event=>{if(saving)event.preventDefault();});
-    const exportButton = button('导出', () => exportStory({ ...story, title: title.value.trim() || story.title }), { class: 'text-button save-story-export', disabled: !story.chapters.length });
+    const exportButton = button('导出', () => exportStory(selectedStory()), { class: 'text-button save-story-export', disabled: !story.chapters.length });
     const heading = pop.querySelector('.popup-heading');
     heading.insertBefore(exportButton, heading.lastElementChild);
   }
@@ -746,7 +799,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
       } catch (e) { error.textContent = e.message; error.hidden = false; }
       finally { pop.inert = false; }
     });
-    const pop = popup('导出番外', el('div', {}, el('p', {}, '按章节顺序导出整篇番外。'), error), [
+    const pop = popup('导出番外', el('div', {}, el('p', {}, `导出《${snapshot.title}》，共 ${snapshot.chapters.length} 节。`), error), [
       button('取消', () => pop.close()), button('HTML', () => exportFile('html'), { class: 'primary' }),
       canExportText(snapshot) ? button('TXT', () => exportFile('txt'), { class: 'outline' }) : null,
     ]);
@@ -947,7 +1000,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
       libraryFilterRow('标签', [{ value: '', name: '全部' }, ...tags.map(t => ({ value: t, name: t }))].map(t => button(t.name, () => { clearSelection('stories'); tag = t.value; render(); }, { 'aria-pressed': tag === t.value, class: tag === t.value ? 'active' : '' })), 'tag-filter'), selectionBar('stories'), list);
   }
   function sampleStory(mode) {
-    return { title: mode === 'phone' ? '晚安之前' : PROSE_PREVIEW_TITLE, mode, snapshot: { character: { name: preview ? '林舟' : catalog.currentCharacter || '角色' } }, chapters: [{ complete: true, ...(mode === 'phone' ? { phoneAppearance: phoneAppearance(state.settings.phoneAppearance) } : {}), content: mode === 'phone' ? serializePhone([...PHONE_EXAMPLES, { type: 'retract', sender: 'char', time: '23:54', text: '其实，只是想多听一会儿你的声音。' }]) : PROSE_PREVIEW_CONTENT }] };
+    return { title: mode === 'phone' ? '晚安之前' : PROSE_PREVIEW_TITLE, mode, snapshot: { character: { name: preview ? '林舟' : catalog.currentCharacter || '角色' } }, chapters: [{ complete: true, readingFontSize: state.settings[mode + 'FontSize'], ...(mode === 'phone' ? { phoneAppearance: phoneAppearance(state.settings.phoneAppearance) } : {}), content: mode === 'phone' ? serializePhone([...PHONE_EXAMPLES, { type: 'retract', sender: 'char', time: '23:54', text: '其实，只是想多听一会儿你的声音。' }]) : PROSE_PREVIEW_CONTENT }] };
   }
   async function savePhoneAppearance(value) {
     const previous = state.settings.phoneAppearance;
@@ -1035,9 +1088,18 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
       const previewPanel = el('div', { class: 'skin-preview' });
       const refreshPreview = () => previewPanel.replaceChildren(el('p', { class: 'muted' }, `正在预览：${title} · ${resolveTheme(state, mode, state.settings[key]).name}`), makeReader(sampleStory(mode), 0, state.settings[key]));
       const choice = singleChoice(title, themes.filter(t => t.mode === mode).map(t => ({ value: t.id, label: t.name })), state.settings[key], value => { selectReadingTheme(mode, value); activate(); scheduleSave(); refreshPreview(); });
+      const sizeKey = mode + 'FontSize';
+      const size = el('select', { 'aria-label': title + '字号', onChange: e => {
+        if (e.target.value) state.settings[sizeKey] = Number(e.target.value);
+        else delete state.settings[sizeKey];
+        activate(); scheduleSave(); refreshPreview();
+      } }, el('option', { value: '' }, '主题默认'), Array.from({ length: 13 }, (_, i) => el('option', { value: i + 12 }, (i + 12) + ' px')));
+      size.value = String(state.settings[sizeKey] || '');
       choice.addEventListener('focusin', activate); refreshPreview();
       const refreshPhone = () => { activate(); refreshPreview(); };
-      return el('div', { class: `skin-column ${skinPreview === mode ? 'current-preview' : ''}`, 'data-mode': mode, onPointerdown: activate }, dropdownField(title, choice), previewPanel,
+      const controls = el('div', { class: 'skin-controls' }, dropdownField(title, choice),
+        el('label', { class: 'field' }, el('span', { class: 'field-label' }, '字号'), size));
+      return el('div', { class: `skin-column ${skinPreview === mode ? 'current-preview' : ''}`, 'data-mode': mode, onPointerdown: activate }, controls, previewPanel,
         mode === 'phone' ? el('div', { class: 'phone-customization' }, button('修改备注', () => editPhoneRemark(refreshPhone), { class: 'text-button' }), button('修改头像', () => editPhoneAvatars(refreshPhone), { class: 'text-button' })) : null);
     });
     const imported = el('input', { type: 'file', accept: '.json,application/json', hidden: true, onChange: e => action(async () => {
@@ -1432,6 +1494,143 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
       el('div',{class:'actions'},button('上传到云端',()=>sync?.run('upload'),{disabled:!sync}),button('从云端下载',()=>sync?.run('download'),{disabled:!sync}),button('查看保留副本',syncCopies),button('下载同步前备份',recovery)),
       el('p',{class:'muted','data-sync-status':true,role:'status',hidden:!syncStatusText()},syncStatusText()));
   }
+  async function trialStore(progress) {
+    const { remote, account } = await host.tavernFiles();
+    return new TavernStore(remote, { account, key: () => host.getKey(), progress });
+  }
+  function librarySummary(data) {
+    const chapters = data.stories.reduce((sum, story) => sum + story.chapters.length, 0);
+    return data.stories.length + ' 篇番外（' + chapters + ' 节） · ' + data.scripts.length + ' 份剧本 · ' + data.scriptDrafts.length + ' 份剧本草稿 · ' + data.categories.length + ' 个分类';
+  }
+  function storagePanel() {
+    const trial = store.tavern;
+    return el('section', { class: 'settings-group' }, el('h2', {}, '数据与存储'),
+      el('p', {}, trial ? '酒馆测试库 · 第 ' + store.head.revision + ' 版' : '当前存储位置 · 浏览器'),
+      el('p', { class: 'muted' }, librarySummary(state)),
+      preview ? el('p', { class: 'muted' }, '模拟酒馆只在本页有效，刷新后测试副本消失。') : null,
+      trial ? el('p', { class: 'muted' }, '修改和删除仅影响此账号的测试副本。换设备前请完成保存并关闭本页。') : null,
+      el('div', { class: 'actions' }, trial ? [
+        button('返回浏览器资料', () => switchStorage('browser')),
+        button('下载上一版', () => action(async () => {
+          const { data } = await store.revision(store.head.previous);
+          download(libraryBackup(data), '瞬息-酒馆上一版.zip', 'application/zip');
+        }), { disabled: !store.head.previous })
+      ] : [button('迁移到酒馆', migrateLibrary, { class: 'outline' }), button('打开酒馆测试库', () => switchStorage('reader'))]));
+  }
+  function switchStorage(target) {
+    if (task || editing || sync?.running || busyAction) return notify('请先完成当前操作。');
+    confirm('切换资料库', target === 'browser' ? '将打开原浏览器资料。酒馆副本中的新增内容不会自动带回，请先备份。' : '将打开当前账号的酒馆测试库，浏览器资料单独保留。', async () => {
+      await freezeStorage(async () => {
+        const next = target === 'browser' ? null : await trialStore();
+        if (inputDirty) { await store.save(state); inputDirty = false; }
+        const data = next && await next.open();
+        await initialize(false, false, target, next && { store: next, data });
+      });
+    });
+  }
+  async function freezeStorage(operation) {
+    if (task || editing || sync?.running || restoringBackup) throw Error('请先结束生成、编辑和同步。');
+    autoSync?.pause();
+    clearTimeout(saveTimer); saveTimer = null; saveAgain = false;
+    restoringBackup = true;
+    ++catalogRequest;
+    try {
+      await backgroundSave;
+      while (imageCommit) await imageCommit;
+      await store.queue;
+      if (!store.health.writable || disposed) throw Error('当前资料不可写，请重新打开。');
+      await operation();
+    } finally {
+      restoringBackup = false;
+      if (ready && !disposed) {
+        if (inputDirty && !store.tavern) scheduleSave();
+        autoSync?.wake();
+      }
+    }
+  }
+  function migrateLibrary() {
+    if (task || editing || busyAction || sync?.running) return notify('请先完成当前操作。');
+    const info = el('p', { role: 'status' }, librarySummary(state));
+    const consent = el('input', { type: 'checkbox' });
+    const start = button('开始迁移', () => action(async () => {
+      if (!consent.checked) return;
+      pop.inert = true;
+      try {
+        await freezeStorage(async () => {
+          const source = store;
+          if (!source.versions.current && inputDirty) await source.save(state);
+          const version = source.revision, sequence = source.sequence;
+          const checkSource = async () => {
+            if (!source.versions.current) throw Error('还没有已确认的本机资料。请先保存资料。');
+            await source.versions.assertConfirmed();
+            const pending = source.readCheckpoint();
+            if (disposed || !source.health.writable || source !== store || version !== source.revision ||
+                sequence !== source.sequence || libraryLocation.current().scope !== source.scope ||
+                source.notices.has('input-deferred') || pending && pending.writer !== source.writer) {
+              throw Error('浏览器资料或输入日志已变化，请关闭其他页面并重新检查。');
+            }
+          };
+          await checkSource();
+          const snapshot = clone(state);
+          tavernState(snapshot, host.getKey(), true);
+          const backup = libraryBackup(snapshot, source.health);
+          download(backup, '瞬息-迁移前-' + Date.now() + '.zip', 'application/zip');
+          info.textContent = '正在检查酒馆测试库…';
+          const next = await trialStore(text => { info.textContent = text; });
+          await next.migrate(snapshot, checkSource);
+          info.textContent = '已回读核对 · ' + librarySummary(snapshot) + '。仍在浏览器模式，请打开酒馆测试库验收。';
+          start.hidden = true;
+          consent.disabled = true;
+        });
+      } catch (error) {
+        info.textContent = '未切换资料库。' + errorRecord(error, '迁移', host.getKey()).message + ' 可先尝试打开酒馆测试库核对。';
+      } finally { pop.inert = false; }
+    }), { class: 'primary', disabled: true });
+    consent.addEventListener('change', () => { start.disabled = !consent.checked; });
+    const pop = popup('迁移到酒馆', el('div', {},
+      info,
+      el('p', {}, '只复制当前浏览器资料，包括设定、草稿、图片和作品快照。保留原库，下载迁移前 ZIP。旧云同步、密钥、设备偏好与诊断不迁入。'),
+      el('p', {}, preview ? '这是模拟迁移，刷新后测试副本消失。' : '角色、预设、世界书和引用的聊天可能随快照上传。能读取服务器文件的人也能查看。历史文件暂不清理。'),
+      el('label', { class: 'check-row' }, consent, '我信任当前酒馆，已备份并关闭其他编辑页面')),
+    [button('关闭', () => pop.close()), start]);
+    pop.addEventListener('cancel', event => { if (pop.inert) event.preventDefault(); });
+  }
+  function refreshTrialStatus() {
+    if (!store?.tavern || !store.health.writable) return;
+    const pending = inputDirty || store.pending || store.sequence !== store.persistedSequence;
+    const label = store.failed ? '尚未保存到酒馆，关闭可能丢失。' : pending ? '酒馆测试库 · 待保存' : '酒馆测试库 · 已保存到酒馆';
+    trialStatus.replaceChildren(el('span', {}, preview ? '模拟 · ' + label : label));
+    if (store.failed) trialStatus.append(
+      button('重试保存', () => action(() => persist()), { class: 'text-button' }),
+      button('下载当前备份', () => action(async () => download(libraryBackup(state), '瞬息-本页备份.zip', 'application/zip')), { class: 'text-button' }));
+  }
+  function resumeEditorDraft() {
+    if (!state.editorDraft) return;
+    const saved = state.stories.find(story => story.id === state.editorDraft.storyId);
+    const index = saved?.chapters.findIndex(ch => ch.id === state.editorDraft.chapterId) ?? -1;
+    if (index >= 0) {
+      tab = 'generate'; storyId = saved.id; chapterIndex = index; editing = true; editText = state.editorDraft.content;
+    }
+  }
+  function takeOver() {
+    const yes = button('确认接手', async () => {
+      pop.inert = true;
+      try {
+        await store.takeOver();
+        resumeEditorDraft();
+        pop.close();
+        content.replaceChildren(); panes.clear();
+        nativePanel?.sync(!launcher.hidden, !store.health.writable);
+        themeButton.disabled = !store.health.writable;
+        render(); refreshTrialStatus(); await refreshCatalog(false);
+      } catch (error) { message.textContent = errorRecord(error, '接手', host.getKey()).message; }
+      finally { pop.inert = false; }
+    }, { class: 'primary' });
+    const message = el('p', {}, '请确认原设备已保存并关闭。一次只用一个页面编辑，同时接手仍可能覆盖。修改和删除会影响同账号的测试副本。');
+    const pop = popup('接手编辑', message, [yes]);
+    pop.addEventListener('cancel', event => { if (pop.inert) event.preventDefault(); });
+    yes.disabled = false;
+  }
   function settingsPage() {
     const s = state.settings;
     const update = (key, value) => { s[key] = value; scheduleSave(); };
@@ -1503,13 +1702,13 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
         download(libraryBackup(state,store.health), `瞬息-恢复前备份-${Date.now()}.zip`, 'application/zip');
         restoringBackup=true;autoSync?.pause();clearTimeout(saveTimer);saveTimer=null;saveAgain=false;
         let saved=false;
-        const checkRoute=()=>{try{const route=libraryLocation.current();if(route.scope!==store.scope||route.databaseName!==store.databaseName)throw Error('资料库入口已变化，请重新打开瞬息后再恢复。');}catch(error){error.code='LIBRARY_LOCATION_CHANGED';throw error;}};
+        const checkRoute=()=>{if(store.tavern)return;try{const route=libraryLocation.current();if(route.scope!==store.scope||route.databaseName!==store.databaseName)throw Error('资料库入口已变化，请重新打开瞬息后再恢复。');}catch(error){error.code='LIBRARY_LOCATION_CHANGED';throw error;}};
         try{
           await backgroundSave;while(imageCommit)await imageCommit;
           checkRoute();await store.save(incoming,{syncMeta:null});saved=true;
           const verified=await store.load();
           if(!store.health.writable)throw Error('恢复资料未通过重新读取检查，原记录已保留。');
-          checkRoute();state=verified;inputDirty=false;
+          checkRoute();state=verified;inputDirty=false;store.onStatus?.();
           storyId = state.stories[0]?.id || null; root.dataset.theme = launcher.dataset.theme = state.settings.theme; launcher.hidden = !state.settings.launcherEnabled; nativePanel?.sync(state.settings.launcherEnabled); render(); notify('备份已恢复并确认保存。');
         }catch(error){
           if(saved||error.code==='LIBRARY_LOCATION_CHANGED'){store.health={kind:'unavailable',writable:false,issues:[{stage:error.code==='LIBRARY_LOCATION_CHANGED'?'location':'restore'}]};store.onHealth?.(store.health);}
@@ -1533,9 +1732,10 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
       el('section', { class: 'settings-group' }, el('h2', {}, '备份'),
         el('div', { class: 'actions' }, button('分类导出', exportCategories), button('备份全部资料', () => action(async () => download(libraryBackup(state,store.health), `瞬息-备份-${new Date().toISOString().slice(0, 10)}.zip`, 'application/zip'))), button('恢复备份', () => restore.click(), { disabled: Boolean(task) })), restore,
         el('p', { class: 'muted' }, '请养成定期备份的习惯，重要修改前建议先备份全部资料。')),
-      el('section', { class: 'settings-group' }, el('h2', {}, '云同步'), syncPanel()),
-      el('section', { class: 'settings-group update-group' }, el('h2', {}, '更新'), el('p', {}, `当前版本 · ${VERSION}`), el('p', { class: 'muted' }, '1.2.9：自动读取柏宝书当前记忆；未安装或读取不可用时保持原有生成方式。'), button('检查更新', () => action(async () => { notify('正在检查更新…'); notify(await host.checkUpdate()); }))),
-      el('section', { class: 'settings-group' }, el('h2', {}, '报错记录'), el('div', { class: 'error-list', 'aria-live': 'polite' }, errorRows())));
+      host.tavernFiles ? storagePanel() : null,
+      store.tavern ? null : el('section', { class: 'settings-group' }, el('h2', {}, '云同步'), syncPanel()),
+      el('section', { class: 'settings-group update-group' }, el('h2', {}, '更新'), el('p', {}, `当前版本 · ${VERSION}`), el('p', { class: 'muted' }, '迁移测试版 · 原浏览器资料与酒馆测试库独立保存。'), button('检查更新', () => action(async () => { notify('正在检查更新…'); notify(await host.checkUpdate()); }))),
+      el('section', { class: 'settings-group' }, el('div', { class: 'error-heading' }, el('h2', {}, '报错记录'), button('复制存储诊断', () => copyLibraryDiagnostic(store.journalDiagnostic(state)), { class: 'text-button storage-diagnostic' })), el('div', { class: 'error-list', 'aria-live': 'polite' }, errorRows())));
   }
   function exportCategories() {
     const choices = [...state.categories, { id: 'uncategorized', name: '未分类' }], selected = new Set(choices.map(c => c.id));
@@ -1566,7 +1766,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
   const onVisibilityChange = () => { if (document.visibilityState === 'hidden') { autoSync?.pause(); flushInputs(); if(ready&&inputDirty&&!restoringBackup&&store?.health.writable)saveWhenIdle().catch(report); } else autoSync?.wake(); };
   const onOnline = () => autoSync?.wake();
   const onOffline = () => { autoSync?.pause(); if(state?.settings.autoSync)autoSync?.status('网络已断开 · 有修改尚未同步时，将在联网并空闲后重试。'); };
-  const beforeUnload = e => { flushInputs(); if (task || editing) { e.preventDefault(); e.returnValue = ''; } };
+  const beforeUnload = e => { flushInputs(); if (task || editing || restoringBackup || store?.tavern && (inputDirty || store.failed || store.pending)) { e.preventDefault(); e.returnValue = ''; } };
   window.addEventListener('resize', placeLauncher); window.addEventListener('beforeunload', beforeUnload);
   launcher.hidden = false;
   try { nativePanel = host.mountSettingsPanel?.({ enabled: !launcher.hidden, setEnabled: setLauncherEnabled, disabled: true }); } catch (error) { report(error); }
@@ -1593,7 +1793,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
     if(ready)applyReadOnly();
   };
   function initializeSync() {
-  if(host.libraryRemote&&store.health.writable) {
+  if(!store.tavern&&host.libraryRemote&&store.health.writable) {
     sync=new LibrarySync({store,remote:host.libraryRemote(),getState:()=>state,prepare:persist,
       canApply:()=>!disposed&&!task&&!editing&&!busyAction&&!shadow.querySelector('.popup[open]'),
       canApplyShared:shared=>{
@@ -1615,7 +1815,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
         if(changed&&!disposed)render(sync.automatic);
       }
     });
-    autoSync=new AutoSync({sync,enabled:()=>ready&&store.health.writable&&state.settings.autoSync===true,
+    autoSync=new AutoSync({sync,enabled:()=>ready&&!restoringBackup&&store.health.writable&&state.settings.autoSync===true,
       active:()=>!disposed&&dialog.open&&document.visibilityState!=='hidden'&&navigator.onLine!==false,
       idle:()=>store.persistedSequence===store.sequence&&!task&&!editing&&!busyAction&&!imageCommit&&!saveTimer&&!shadow.querySelector('.popup[open]')&&!openDropdowns.size&&!dialog.classList.contains('reading-fullscreen')&&!shadow.activeElement?.matches('textarea,input:not([type=checkbox]):not([type=radio]),select,[contenteditable],iframe'),
       dirty:()=>!equalSync(sharedState(state),store.syncMeta?.base),onStatus:()=>refreshSyncStatus(sync.status)});
@@ -1634,10 +1834,16 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
       startupError ? el('div', { class: 'actions' }, libraryAttempted ? button('继续使用瞬息', () => initialize(true), { class: 'primary' }) : null,
         button('重试', () => initialize(), { class: 'outline' }),startupDiagnostic ? button('复制诊断',()=>copyLibraryDiagnostic(startupDiagnostic),{class:'text-button'}) : null) : null));
   }
-  function initialize(fresh = false, recoverInterrupted = false) {
-    if (loading || disposed || ready && store.health.writable) return loading;
+  function initialize(fresh = false, recoverInterrupted = false, target = '', prepared = null) {
+    if (loading || disposed || ready && store.health.writable && !target) return loading;
     if (task) { stop(); notify('正在停止生成，请稍后再试。'); return; }
-    ready = false; protection.hidden = true; libraryAttempted = false;
+    ready = false; protection.hidden = true; protection.replaceChildren(); trialStatus.replaceChildren(); libraryAttempted = false;
+    ++catalogRequest;
+    if (target) {
+      category = 'all'; tag = query = scriptTag = scriptQuery = ''; tab = 'generate'; continuationOpen = false;
+      for (const selection of Object.values(selections)) { selection.active = false; selection.ids.clear(); }
+      generationError = null; status.textContent = '';
+    }
     autoSync?.dispose(); autoSync = null; sync?.dispose(); sync = null;
     clearTimeout(saveTimer); saveTimer = null; saveAgain = false;
     editing = false; editText = ''; storyId = null; chapterIndex = 0;
@@ -1655,13 +1861,23 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
         if (disposed) return;
         startupStyle.textContent = stylesheet;
         if (store) await store.close(); if (disposed) return;
-        libraryAttempted = true;
+        if (host.tavernFiles && !preview && !target && !fresh && !recoverInterrupted && !store) {
+          content.replaceChildren(el('section', { class: 'page startup-page' },
+            el('h1', {}, '选择资料库'),
+            el('p', {}, '迁移测试版 · 首次请打开浏览器资料，到设置里迁移。两份资料各自保存。'),
+            el('div', { class: 'actions' },
+              button('打开浏览器资料', () => initialize(false, false, 'browser'), { class: 'primary' }),
+              button('打开酒馆测试库', () => initialize(false, false, 'reader'), { class: 'outline' }))));
+          return;
+        }
+        libraryAttempted = target !== 'reader';
         phase = 'location';
-        const route = fresh ? libraryLocation.next() : libraryLocation.current();
-        store = new LibraryStore(route.scope, undefined, null, { databaseName: route.databaseName });
+        const route = target === 'reader' ? null : fresh ? libraryLocation.next() : libraryLocation.current();
+        store = route ? new LibraryStore(route.scope, undefined, null, { databaseName: route.databaseName }) : prepared?.store || await trialStore();
+        if (store.tavern) store.onStatus = refreshTrialStatus;
         store.onHealth=health=>{if(ready&&!health.writable){autoSync?.pause();task?.controller.abort();applyReadOnly();}};
         phase = 'open';
-        let loaded = await store.open({recoverInterrupted,deferInputSave:true});
+        let loaded = prepared?.data || await store.open({recoverInterrupted,deferInputSave:true});
         if (disposed) return;
         phase = 'startup-validation';
         loaded.themes = loaded.themes.map(validateTheme);
@@ -1679,16 +1895,12 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
           phase = 'location'; libraryLocation.activate(route);
         }
         state = loaded;inputDirty=false; storyId = state.stories[0]?.id || null;
-        if (state.editorDraft) {
-          const saved = state.stories.find(story => story.id === state.editorDraft.storyId);
-          const index = saved?.chapters.findIndex(ch => ch.id === state.editorDraft.chapterId) ?? -1;
-          if (index >= 0) { storyId = saved.id; chapterIndex = index; editing = true; editText = state.editorDraft.content; }
-        }
+        if (store.health.writable) resumeEditorDraft();
         ready = true;
         root.dataset.theme = launcher.dataset.theme = state.settings.theme;
         launcher.hidden = state.settings.launcherEnabled === false;
-        nativePanel?.sync(!launcher.hidden);
-        themeButton.disabled = false; themeButton.replaceChildren(windowIcon(state.settings.theme));
+        nativePanel?.sync(!launcher.hidden, !store.health.writable);
+        themeButton.disabled = !store.health.writable; themeButton.replaceChildren(windowIcon(state.settings.theme));
         placeLauncher(); content.replaceChildren(); panes.clear(); render(); initializeSync();
         if (fresh) notify('已进入新的本地资料库，可以继续使用瞬息。');
         else if(store.notices?.has('interrupted'))notify('上次保存被打断，已恢复最近确认的资料；未完成内容另行保留，上次修改可能未保存。');
