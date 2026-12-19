@@ -263,7 +263,8 @@ export class TavernHost {
   async generate({ messages, settings, snapshot, signal, onChunk }) {
     const c = this.getContext(), Service = c.ChatCompletionService;
     if (!Service?.sendRequest || !Service?.presetToGeneratePayload) throw new Error('当前酒馆缺少 ChatCompletionService，请使用 SillyTavern 1.15.0～1.18.x。');
-    const memories = [readBaiBaiMemory(), readHoraeMemory()].filter(Boolean);
+    const inject = settings.autoInjectMemory !== false && this.canInjectMemory?.() !== false;
+    const memories = inject ? [readBaiBaiMemory(), readHoraeMemory()].filter(Boolean) : [];
     if (memories.length) {
       messages = [...memories, ...messages];
       if (messages.reduce((size, message) => size + message.content.length, 0) > 1000000) throw new Error('请求输入超过一百万字符的保护上限。');

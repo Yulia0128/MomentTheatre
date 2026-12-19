@@ -4,6 +4,7 @@ import { tagNames, catalogSettings } from './tag-catalog.js';
 import { tagPatch, categoryPatch, deleteCollectionPatch } from './library-collections.js';
 import { phoneAppearance, avatarUrl, avatarFile, checkAvatarImage } from './phone-appearance.js';
 import { libraryBackup, restoreLibraryBackup } from './library-backup.js';
+import { branchesOf, branchTitle, forkStory } from './story-branches.js';
 import { limitDraftStories } from './draft-retention.js';
 import { readerFullscreen, readingIcon } from './reader-fullscreen.js';
 import { USER_AVATAR, CHAR_AVATAR } from './avatar-data.js';
@@ -261,6 +262,14 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
     })();
     try { await backgroundSave; } finally { backgroundSave = null; }
   }
+  function setSoundEnabled(value) {
+    if (!ready || restoringBackup || !store.health.writable) {
+      nativePanel?.sync(!launcher.hidden, !ready || !store.health.writable, state?.settings.generationSound !== false);
+      return;
+    }
+    state.settings.generationSound = value;
+    scheduleSave();
+  }
   function setLauncherEnabled(value) { if (!ready) { nativePanel?.sync(!launcher.hidden, true); return; } state.settings.launcherEnabled = value; launcher.hidden = !value; nativePanel?.sync(value); scheduleSave(); }
   async function action(fn) { if (busyAction||store?.health.writable===false) return; busyAction = true; try { await fn(); } catch (e) { report(e); } finally { busyAction = false; } }
   async function open() {
@@ -444,6 +453,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
       if (chapterMode !== 'html' && chapterIndex === story.chapters.length - 1) {
         try { canTopUp = contentLength(chapter.content, chapterMode) < chapterTarget; } catch { /* Keep malformed partial content editable. */ }
       }
+      if (story.branch) page.append(el('div', { class: 'branch-current' }, el('small', {}, branchLabel(story)), el('strong', {}, story.title)));
       page.append(el('div', { class: 'chapter-bar' }, el('div', { class: 'chapter-progress' }, el('span', { class: 'chapter-count muted', 'aria-live': 'polite' }, chapterCount(story, chapter)), canTopUp && !editing ? button('继续补足', () => run(false, true), { class: 'text-button', disabled: Boolean(task) }) : null), el('div', { class: 'chapter-tools' }, story.mode === 'html' ? null : el('div', { class: 'chapter-buttons', 'aria-label': '章节' }, story.chapters.map((ch, i) => button(String(i + 1), () => { if (editing) return notify('请先保存编辑。'); chapterIndex = i; render(); }, { 'aria-pressed': chapterIndex === i, class: chapterIndex === i ? 'selected' : '' }))), expand)));
       if (editing) {
         const phoneChapter = (story.chapters[chapterIndex].mode || story.mode) === 'phone';
@@ -487,10 +497,12 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
           continuationOpen = !continuationOpen;
           toggle.setAttribute('aria-expanded', String(continuationOpen)); continuation.hidden = !continuationOpen;
         }, { class: 'section-toggle', 'aria-expanded': continuationOpen });
-        toggle.append(chevron()); page.append(toggle);
+        toggle.append(chevron());
+        page.append(el('div', { class: 'continuation-tools' }, toggle,
+          button('剧情分支', () => showBranches(story, chapterIndex), { class: 'outline', disabled: Boolean(task) })));
         {
           const input = el('textarea', { rows: 3, value: story.continuationDraft || '', placeholder: '想让接下来发生什么？也可以填写台词、动作或文风要求。', disabled: Boolean(task), onInput: e => { story.continuationDraft = e.target.value; scheduleSave(); } });
-          continuation = el('div', { class: 'continuation', hidden: !continuationOpen }, el('p', { class: 'muted' }, `接续第 ${story.chapters.length} 节，生成第 ${story.chapters.length + 1} 节`),
+          continuation = el('div', { class: 'continuation', hidden: !continuationOpen }, el('p', { class: 'muted' }, `${story.branch ? story.title + ' · ' : ''}接续第 ${story.chapters.length} 节，生成第 ${story.chapters.length + 1} 节`),
             label('续写要求（选填）', input, '留空则根据上文自然续写'),
             el('div', { class: 'submit-row' }, el('fieldset', { class: 'mode-choice', disabled: Boolean(task) }, el('legend', {}, '续写模式'), ['prose','phone'].map(value => el('label', {}, el('input', { type: 'radio', name: 'continuation-mode', value, checked: (story.continuationMode || story.mode) === value, onChange: () => { story.continuationMode = value; scheduleSave(); } }), value === 'prose' ? '正文' : '小手机'))), button(task ? '生成中…' : '开始续写', () => run(true), { class: 'primary', disabled: Boolean(task) })));
           page.append(continuation);
@@ -499,6 +511,47 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
     } else if (!task && story) page.append(el('div', { class: 'empty-state' }, el('h2', {}, story.title || '番外'), el('p', {}, '这篇番外暂无章节。'), button('删除整篇', () => deleteStory(story))));
     else if (!task) page.append(el('div', { class: 'empty-state' }, el('h2', {}, '故事从这里开始'), el('p', {}, '写下另一种相遇。正文、小手机与 HTML，由你选择。')));
     return page;
+  }
+  const branchLabel = story => story.branch?.through ? `从第 ${story.branch.through} 节分出` : '原线';
+  function showBranches(source, index) {
+    if (task || editing || busyAction) return;
+    const family = branchesOf(state.stories, source);
+    const name = el('input', { maxlength: 120, value: branchTitle(family, source) });
+    const error = el('p', { class: 'form-error', role: 'alert', hidden: true });
+    let pop, saving = false;
+    function openRoute(story) {
+      pop.close();
+      storyId = story.id; chapterIndex = Math.max(0, story.chapters.length - 1);
+      generationError = null; continuationOpen = true; render();
+      panes.get('generate')?.page.querySelector('.continuation')?.scrollIntoView({ block: 'nearest' });
+    }
+    const create = button('创建并续写', () => action(async () => {
+      saving = true; pop.inert = true; error.hidden = true; create.textContent = '保存中…';
+      try {
+        if (backgroundSave) await backgroundSave;
+        while (imageCommit) await imageCommit;
+        if (disposed || !ready || task || editing || restoringBackup || sync?.running || current() !== source) throw Error('资料正在变化，请稍后重新打开分支。');
+        const stories = forkStory(state.stories, source, index, name.value);
+        await persist({ stories });
+        if (!disposed) openRoute(stories[0]);
+      } catch (failure) {
+        error.textContent = failure.message; error.hidden = false;
+      } finally {
+        saving = false; pop.inert = false; create.textContent = '创建并续写';
+      }
+    }), { class: 'primary', disabled: !source.chapters[index].complete });
+    pop = popup('剧情分支', el('div', { class: 'branch-body' },
+      el('div', { class: 'choice-list' }, family.map(item => button([
+        el('strong', {}, item.title),
+        el('small', {}, `${item === source ? '当前 · ' : ''}${branchLabel(item)} · 共 ${item.chapters.length} 节`),
+      ], () => openRoute(item), { disabled: item === source, 'aria-current': item === source }))),
+      el('strong', {}, `从第 ${index + 1} 节末尾分出`),
+      source.chapters[index].complete ? [
+        label('分支标题', name),
+        el('small', {}, '两条路线都会收藏到「故事」。新分支保留前文、本节和对应总结，之后独立保存。点「开始续写」才会生成。'),
+      ] : el('small', {}, '本节还未完成，请先完成本节或选择前面的章节。'), error),
+      [button('取消', () => pop.close()), create], 'branch-popup');
+    pop.addEventListener('cancel', event => { if (saving) event.preventDefault(); });
   }
   async function run(continuing, toppingUp = false) {
     if (!ready || disposed || !store.health.writable || task || editing) return;
@@ -512,12 +565,14 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
     if (continuing && (!previousStory?.chapters.length || previousStory.mode === 'html' || mode === 'html')) return;
     if (continuing && previousStory.chapters.at(-1).complete === false) return notify('请先编辑并标记最后一节完成，或删除未完成章节，再继续续写。', true);
     const controller = new AbortController();
-    finishedSound.prepare();
+    if (settings.generationSound !== false) finishedSound.prepare();
     let readingTheme = null;
     generationError = null;
     const appearance = mode === 'phone' ? phoneAppearance(unfinished ? unfinished.phoneAppearance : settings.phoneAppearance) : undefined;
     const generation = { controller, partial: unfinished?.content || '', stream: settings.stream !== false, story: previousStory, instruction: unfinished?.instruction || (continuing ? previousStory.continuationDraft || '' : ''), conflict: false, appended: false, stage: '读取资料' };
     task = generation; launcher.classList.remove('complete'); launcher.classList.add('busy'); render();
+    // A late opt-out also covers retries, top-ups and the title request.
+    host.canInjectMemory = () => state.settings.autoInjectMemory !== false;
     host.onMainConflict = () => { generation.conflict = true; controller.abort(); };
     try {
       if (store.tavern) await store.assertCurrent();
@@ -537,7 +592,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
         if (mode === 'prose' && snapshot.characterKey) generation.readingRegex.push(...selectedRegexRules({ key:snapshot.characterKey, rules:snapshot.characterRegex || [] }, settings, 'regexCharacters')); 
       }
       if (mode === 'html') { generation.readingRegex = htmlFilterRules(generation.readingRegex); }
-      const needsTitle = mode !== 'phone' && (previousStory?.title === '未命名番外' || !(previousStory?.chapters || []).some(ch => (ch.mode || previousStory.mode) === 'prose')); 
+      const needsTitle = mode !== 'phone' && !previousStory?.branch && (previousStory?.title === '未命名番外' || !(previousStory?.chapters || []).some(ch => (ch.mode || previousStory.mode) === 'prose'));
       if (unfinished?.readingTheme) settings.phoneTheme = unfinished.readingTheme.id;
       if (controller.signal.aborted) throw new DOMException('已停止', 'AbortError');
       const onPhase = message => { generation.stage = message.includes('总结') ? '剧情总结' : message.includes('补') ? '自动补写' : '生成'; status.textContent = message; };
@@ -576,7 +631,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
         try { generation.story.title = await generateTitle({ host, settings, snapshot, prompt, content: result.content, signal: controller.signal }); await persist(); } catch (error) { if (controller.signal.aborted) throw error; report(error, '标题生成'); }
       }
       if (controller.signal.aborted || disposed) throw new DOMException('已停止', 'AbortError');
-      if (result.complete !== false) void finishedSound.play();
+      if (result.complete !== false && state.settings.generationSound !== false) void finishedSound.play();
       unread = !dialog.open; launcher.querySelector('.unread').hidden = !unread;
       launcher.classList.add('complete'); setTimeout(() => launcher.classList.remove('complete'), 3000);
       if (mode === 'html') { clearTimeout(noticeTimer); status.textContent = ''; }
@@ -596,7 +651,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
       if (store.tavern && store.failed) refreshTrialStatus();
       else if (controller.signal.aborted) notify(mode === 'html' ? 'HTML 生成已停止。已收到的代码已保留，可编辑补全或重新生成。' : generation.appended ? '已停止，本节已保存。' : generation.conflict ? '正文开始生成，已停止跟随模式的番外；已收到的内容保留为草稿。' : '已停止。收到的内容已保留；请编辑并标记本节完成后再续写。');
       else report(error, generation.stage);
-    } finally { task = null; host.onMainConflict = null; launcher.classList.remove('busy'); render(); }
+    } finally { task = null; host.canInjectMemory = null; host.onMainConflict = null; launcher.classList.remove('busy'); render(); }
   }
   function stop() {
     if(!task||task.stopping)return;
@@ -1874,7 +1929,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
           const verified=await store.load();
           if(!store.health.writable)throw Error('恢复资料未通过重新读取检查，原记录已保留。');
           checkRoute();state=verified;inputDirty=false;store.onStatus?.();
-          storyId = state.stories[0]?.id || null; root.dataset.theme = launcher.dataset.theme = state.settings.theme; launcher.hidden = !state.settings.launcherEnabled; nativePanel?.sync(state.settings.launcherEnabled); render(); notify('备份已恢复并确认保存。');
+          storyId = state.stories[0]?.id || null; root.dataset.theme = launcher.dataset.theme = state.settings.theme; launcher.hidden = !state.settings.launcherEnabled; nativePanel?.sync(state.settings.launcherEnabled, false, state.settings.generationSound !== false); render(); notify('备份已恢复并确认保存。');
         }catch(error){
           if(saved||error.code==='LIBRARY_LOCATION_CHANGED'){store.health={kind:'unavailable',writable:false,issues:[{stage:error.code==='LIBRARY_LOCATION_CHANGED'?'location':'restore'}]};store.onHealth?.(store.health);}
           throw error;
@@ -1887,7 +1942,8 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
           sourceRow('当前面具', el('div', { class: 'source-text persona-current' }, el('strong', {}, s.personaMode === 'custom' ? s.customPersonaName || '我' : catalog.currentPersona || '我'), (() => { const arrow = button('', editPersona, { class: 'source-arrow icon-button', 'aria-label': '编辑当前面具' }); arrow.innerHTML = phoneIcon('arrow'); return arrow; })())),
           sourceSelector('preset'), regexSelector(), regexSelector('character'), sourceSelector('book')),
         el('div', { class: 'context-row' }, el('label', { class: 'check-row' }, el('input', { type: 'checkbox', checked: s.readContext, onChange: e => { update('readContext', e.target.checked); render(); } }), '读取正文上下文'),
-          el('input', { type: 'number', min: 1, max: 200, value: s.contextCount, disabled: !s.readContext, 'aria-label': '读取最近消息数', onChange: e => { update('contextCount', Math.min(200, Math.max(1, Math.floor(Number(e.target.value)) || 10))); e.target.value = s.contextCount; } }), el('small', {}, '条'))),
+          el('input', { type: 'number', min: 1, max: 200, value: s.contextCount, disabled: !s.readContext, 'aria-label': '读取最近消息数', onChange: e => { update('contextCount', Math.min(200, Math.max(1, Math.floor(Number(e.target.value)) || 10))); e.target.value = s.contextCount; } }), el('small', {}, '条'),
+          el('label', { class: 'check-row' }, el('input', { type: 'checkbox', checked: s.autoInjectMemory !== false, onChange: e => update('autoInjectMemory', e.target.checked) }), '自动注入记忆插件'))),
       el('section', { class: 'settings-group' }, el('h2', {}, '生成参数'),
         el('div', { class: 'parameter-pair' }, settingNumber('目标正文字数', 'words', 100, 20000), settingNumber('目标消息条数', 'targetMessages', 1, 1000)),
         el('div', { class: 'parameter-pair top-up-options' }, el('label', { class: 'top-up-toggle' }, el('input', { type: 'checkbox', checked: s.autoTopUp !== false, onChange: e => { update('autoTopUp', e.target.checked); refreshTopUpStepper(); } }), el('span', {}, '开启自动补足字数')), el('div', { class: 'top-up-setting' }, el('span', {}, '自动补足'), topUpStepper, el('span', {}, '次'))),
@@ -1931,7 +1987,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
   const beforeUnload = e => { flushInputs(); if (task || editing || restoringBackup || store?.tavern && (inputDirty || store.failed || store.pending)) { e.preventDefault(); e.returnValue = ''; } };
   window.addEventListener('resize', placeLauncher); window.addEventListener('beforeunload', beforeUnload);
   launcher.hidden = false;
-  try { nativePanel = host.mountSettingsPanel?.({ enabled: !launcher.hidden, setEnabled: setLauncherEnabled, disabled: true }); } catch (error) { report(error); }
+  try { nativePanel = host.mountSettingsPanel?.({ enabled: !launcher.hidden, setEnabled: setLauncherEnabled, setSoundEnabled, disabled: true }); } catch (error) { report(error); }
   try { wandEntry = host.mountWandEntry?.({ open }); } catch (error) { report(error); }
   window.addEventListener('pagehide', flushInputs); document.addEventListener('visibilitychange', onVisibilityChange);
   window.addEventListener('online',onOnline);window.addEventListener('offline',onOffline);
@@ -1971,6 +2027,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
         const recovery=changed||!await store.syncRecovery();
         await store.save(next,{syncMeta:metadata,recovery,...guard});
         state=next;
+        nativePanel?.sync(!launcher.hidden, !store.health.writable, state.settings.generationSound !== false);
         if(!state.stories.some(story=>story.id===storyId))storyId=state.stories[0]?.id||null;
         chapterIndex=Math.min(chapterIndex,Math.max(0,(current()?.chapters.length||1)-1));
         root.dataset.theme=launcher.dataset.theme=state.settings.theme;themeButton.replaceChildren(windowIcon(state.settings.theme));
@@ -2106,7 +2163,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
         ready = true;
         root.dataset.theme = launcher.dataset.theme = state.settings.theme;
         launcher.hidden = state.settings.launcherEnabled === false;
-        nativePanel?.sync(!launcher.hidden, !store.health.writable);
+        nativePanel?.sync(!launcher.hidden, !store.health.writable, state.settings.generationSound !== false);
         themeButton.disabled = !store.health.writable; themeButton.replaceChildren(windowIcon(state.settings.theme));
         placeLauncher(); content.replaceChildren(); panes.clear(); render();
         if (store.tavern) refreshTrialStatus(); else initializeSync();
