@@ -1509,7 +1509,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
       }, { class: 'primary', disabled: true });
       consent.addEventListener('change', () => { proceed.disabled = !consent.checked; });
       const pop = popup('核对预设中的 key 参数', el('div', { class: 'prompt-review' },
-        el('p', {}, '以下提示词含 ?key= 或 &key=，可能是普通参数，也可能是访问凭据。相同提示词已合并。'),
+        el('p', {}, '番外编号按将要写入的资料排序。以下提示词含 ?key= 或 &key=，可能是普通参数，也可能是访问凭据。相同提示词已合并。'),
         details,
         el('p', {}, '继续会将提示词和参数值原样存入酒馆。能读取服务器文件的人也能看到。用途不明时请取消并核对预设。'),
         el('label', { class: 'check-row' }, consent, '我已核对，允许上传以上提示词及参数值')),
@@ -1517,6 +1517,41 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
       privacyDialog = pop;
       pop.addEventListener('close', () => {
         privacyDialog = null;
+        resolve(!disposed && pop.returnValue === 'approved');
+      }, { once: true });
+    });
+  }
+  let mergeDialog = null;
+  function confirmMerge(report, remote, result, revision) {
+    if (disposed || mergeDialog) return false;
+    return new Promise(resolve => {
+      const rows = report.rows.filter(r => r.same || r.added || r.copies).map(r => {
+        const summary = r.label + ' · 新增 ' + r.added + ' · 跳过 ' + r.same + ' · 副本 ' + r.copies;
+        return r.details.length ? el('details', {}, el('summary', {}, summary),
+          r.details.map(text => el('p', {}, text)), r.added + r.copies > 100 ? el('small', {}, '仅展示前 100 项标题') : null)
+          : el('p', {}, summary);
+      });
+      const status = el('p', { role: 'status' });
+      const pop = popup('合并预览', el('div', { class: 'prompt-review' },
+        el('strong', {}, '酒馆 · 第 ' + revision + ' 版'), el('p', {}, librarySummary(remote)),
+        el('strong', {}, '当前浏览器'), el('p', {}, librarySummary(state)),
+        el('div', { class: 'prompt-review-group' }, rows),
+        el('strong', {}, report.unchanged ? '没有需要写入的变化' : '合并后'), el('p', {}, librarySummary(result)),
+        report.archived ? el('p', {}, '未收藏番外最多 10 篇。本机超出的 ' + report.archived + ' 篇会收藏到「迁入待整理」。') : null,
+        report.converted ? el('p', {}, '两端番外设定不同，本机设定保留在「新建剧本 → 迁入的番外设定」。') : null,
+        report.imported.length ? el('p', {}, '还会迁入本机的' + report.imported.join('、') + '。') : null,
+        report.left.length ? el('p', {}, report.left.join('、') + '仅保留在原浏览器和本机备份中。') : null,
+        el('p', {}, '同一份作品完全相同就跳过，有改动就保留两份。不同编号的同名作品会分别保留。沿用酒馆的连接、人物、外观和其他设置。旧库中的作品可能会被重新加入。'),
+        el('p', {}, '请先关闭其他编辑页。合并会让旧页面失去编辑权，完成后需重新打开。'),
+        button('下载合并前的酒馆备份', () => {
+          try { download(libraryBackup(remote), '瞬息-合并前酒馆-' + Date.now() + '.zip', 'application/zip'); }
+          catch { status.textContent = '备份生成失败，请取消并另行备份。'; }
+        }, { class: 'outline' }), status),
+      [button('取消', () => pop.close()), button(report.unchanged ? '完成核对' : '确认合并',
+        () => pop.close('approved'), { class: 'primary' })]);
+      mergeDialog = pop;
+      pop.addEventListener('close', () => {
+        mergeDialog = null;
         resolve(!disposed && pop.returnValue === 'approved');
       }, { once: true });
     });
@@ -1601,28 +1636,31 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
           const snapshot = clone(state);
           info.textContent = '正在检查酒馆测试库…';
           const next = await trialStore(text => { info.textContent = text; });
-          await next.migrate(snapshot, checkSource, async () => {
+          const result = await next.migrate(snapshot, checkSource, async () => {
             await checkSource();
             const backup = libraryBackup(snapshot, source.health);
             download(backup, '瞬息-迁移前-' + Date.now() + '.zip', 'application/zip');
-          });
-          info.textContent = '已回读核对 · ' + librarySummary(snapshot) + '。仍在浏览器模式，请打开酒馆测试库验收。';
+          }, confirmMerge);
+          const outcome = result.unchanged ? '核对完成，酒馆库未修改' : result.merged ? '已合并并回读核对' : '已回读核对';
+          info.textContent = outcome + ' · ' + librarySummary(result.data) + '。当前仍在浏览器模式。';
+          review.hidden = false;
           start.hidden = true;
           consent.disabled = true;
         });
       } catch (error) {
-        info.textContent = error.code === 'PROMPT_NOT_CONFIRMED'
+        info.textContent = ['PROMPT_NOT_CONFIRMED', 'MERGE_CANCELLED'].includes(error.code)
           ? '已取消迁移。未上传本次资料，仍使用浏览器资料。'
           : '未切换资料库。' + errorRecord(error, '迁移', host.getKey()).message;
       } finally { pop.inert = false; }
     }), { class: 'primary', disabled: true });
     consent.addEventListener('change', () => { start.disabled = !consent.checked; });
+    const review = button('只读核对酒馆库', () => { pop.close(); switchStorage('reader'); }, { hidden: true, class: 'primary' });
     const pop = popup('迁移到酒馆', el('div', {},
       info,
-      el('p', {}, '只复制当前浏览器资料，包括设定、草稿、图片和作品快照。保留原库，下载迁移前 ZIP。旧云同步、独立 API 密钥、设备偏好与诊断不迁入。'),
+      el('p', {}, '首次会复制当前浏览器资料。已有酒馆库时先预览，确认合并后才写入。原库保留，上传前会下载本机 ZIP。旧云同步、独立 API 密钥、设备偏好与诊断不迁入。'),
       el('p', {}, preview ? '这是模拟迁移，刷新后测试副本消失。' : '角色、预设、世界书和引用的聊天可能随快照上传。能读取服务器文件的人也能查看。历史文件暂不清理。'),
       el('label', { class: 'check-row' }, consent, '我信任当前酒馆，已备份并关闭其他编辑页面')),
-    [button('关闭', () => pop.close()), start]);
+    [button('关闭', () => pop.close()), start, review]);
     pop.addEventListener('cancel', event => { if (pop.inert) event.preventDefault(); });
   }
   function refreshTrialStatus() {
@@ -1894,7 +1932,8 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
         if (host.tavernFiles && !preview && !target && !fresh && !recoverInterrupted && !store) {
           content.replaceChildren(el('section', { class: 'page startup-page' },
             el('h1', {}, '选择资料库'),
-            el('p', {}, '迁移测试版 · 首次请打开浏览器资料，到设置里迁移。两份资料各自保存。'),
+            el('p', {}, '这台设备有旧资料？先打开浏览器资料，备份后到设置里迁移。多台设备请逐台合并。'),
+            el('p', {}, '已迁移或本机没有要带走的资料，可直接打开酒馆测试库，只读核对。'),
             el('div', { class: 'actions' },
               button('打开浏览器资料', () => initialize(false, false, 'browser'), { class: 'primary' }),
               button('打开酒馆测试库', () => initialize(false, false, 'reader'), { class: 'outline' }))));
@@ -1953,5 +1992,5 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
   host.onCharacterChange?.(() => { if (ready) refreshCatalog(false); });
   if (preview) open();
   const initialLoad = initialize();
-  return { open, ready: initialLoad, retry: initialize, async dispose() { disposed = true; privacyDialog?.close(); autoSync?.dispose(); finishedSound.dispose(); wandEntry?.dispose(); fullscreen.dispose(); sync?.dispose(); stop(); launcherObserver.disconnect(); filterObserver.disconnect(); filterLayouts.clear(); clearTimeout(saveTimer); clearTimeout(noticeTimer); if (imageCommit) await imageCommit.catch(() => {}); if (ready&&store.health.writable&&inputDirty&&!restoringBackup) await store.save(state).catch(() => {}); await store?.close(); host.dispose(); window.removeEventListener('message', onReaderMessage); window.removeEventListener('resize', placeLauncher); window.removeEventListener('beforeunload', beforeUnload); window.removeEventListener('pagehide', flushInputs); document.removeEventListener('visibilitychange', onVisibilityChange); window.removeEventListener('online',onOnline);window.removeEventListener('offline',onOffline);nativePanel?.dispose(); launcher.remove(); removeLauncherStyle(); root.remove(); } };
+  return { open, ready: initialLoad, retry: initialize, async dispose() { disposed = true; privacyDialog?.close(); mergeDialog?.close(); autoSync?.dispose(); finishedSound.dispose(); wandEntry?.dispose(); fullscreen.dispose(); sync?.dispose(); stop(); launcherObserver.disconnect(); filterObserver.disconnect(); filterLayouts.clear(); clearTimeout(saveTimer); clearTimeout(noticeTimer); if (imageCommit) await imageCommit.catch(() => {}); if (ready&&store.health.writable&&inputDirty&&!restoringBackup) await store.save(state).catch(() => {}); await store?.close(); host.dispose(); window.removeEventListener('message', onReaderMessage); window.removeEventListener('resize', placeLauncher); window.removeEventListener('beforeunload', beforeUnload); window.removeEventListener('pagehide', flushInputs); document.removeEventListener('visibilitychange', onVisibilityChange); window.removeEventListener('online',onOnline);window.removeEventListener('offline',onOffline);nativePanel?.dispose(); launcher.remove(); removeLauncherStyle(); root.remove(); } };
 }

@@ -1,6 +1,7 @@
 import { id, clone, normalizeState, emptyState } from './model.js';
 import { canonicalEqual, digest, seal, unseal } from './storage-records.js';
 import { packBundle, unpackBundle, validateBundle, validatePart } from './data-bundle.js';
+import { mergeTavernLibraries } from './tavern-merge.js';
 import { LOCAL_SETTINGS } from './library-sync.js';
 
 // This trial owns only this namespace. Never pass a filename from a manifest to fetch.
@@ -154,6 +155,7 @@ export class TavernStore {
   async publish(next, beforeWrite = async () => {}) {
     await this.assertCurrent();
     await beforeWrite();
+    await this.assertCurrent();
     await this.guard();
     try { await this.remote.write(HEAD, seal(next)); }
     catch (error) {
@@ -185,12 +187,32 @@ export class TavernStore {
     }
     return clean;
   }
-  async migrate(source, checkSource, beforeUpload) {
-    if (this.head || await this.index()) throw Error('已有酒馆测试库，已阻止重复迁移。请打开现有副本核对。');
-    const clean = await this.prepare(source, true);
+  async migrate(source, checkSource, beforeUpload, confirmMerge) {
+    const existing = await this.index();
+    if (this.head || (existing && !confirmMerge)) throw Error('已有酒馆测试库，已阻止重复迁移。请打开现有副本核对。');
+    let candidate = source;
+    if (existing) {
+      const remote = await this.open();
+      if (!canonicalEqual(existing, this.head)) throw conflict();
+      const local = tavernState(source, this.key(), true, new Map());
+      const { data, report } = mergeTavernLibraries(remote, local);
+      if (await confirmMerge(report, remote, data, existing.revision) !== true) {
+        throw Object.assign(Error('已取消合并。'), { code: 'MERGE_CANCELLED' });
+      }
+      await checkSource?.();
+      await this.assertCurrent();
+      if (report.unchanged) return { data: remote, unchanged: true };
+      candidate = data;
+    }
+    const clean = await this.prepare(candidate, true);
+    await checkSource?.();
+    await this.assertCurrent();
     await beforeUpload?.();
+    await checkSource?.();
     await this.commit(clean, checkSource);
-    if (!canonicalEqual(await this.open(), clean)) throw Error('重新打开后的资料不一致，已停止切换。');
+    const published = this.head, data = await this.open();
+    if (!canonicalEqual(published, this.head) || !canonicalEqual(data, clean)) throw conflict();
+    return { data, merged: !!existing };
   }
   async commit(data, checkSource) {
     await this.assertCurrent();
