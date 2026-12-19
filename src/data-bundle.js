@@ -10,25 +10,36 @@ const bytes = text => new TextEncoder().encode(text).length;
 
 // Bounded requests, reusable content-addressed blocks, and one copy per avatar.
 // The hydrated document retains the legacy application schema/checksum semantics.
-export function packBundle(value, kind) {
+export function packBundle(value, kind, previousLayout = null) {
   const { data, assets } = packAvatars(value), blocks = new Map(); let total = 0;
-  const split = text => {
+  // Keep unchanged story chunks aligned when a tag or setting before them grows.
+  // The hint only affects boundaries. Every byte is still hashed independently.
+  let layout = null;
+  const split = (text, document = false) => {
+    const offset = document ? text.indexOf(',"stories":') : -1;
+    let first = PART_CHARS;
+    if (offset >= 0 && previousLayout && text.length > PART_CHARS) {
+      const shift = previousLayout.first + offset - previousLayout.offset;
+      first = ((shift - 1) % PART_CHARS + PART_CHARS) % PART_CHARS + 1;
+      if (first === 1 && /[\uD800-\uDBFF]/.test(text[0])) first = PART_CHARS;
+    }
     total += bytes(text); if (total > BUNDLE_LIMIT) throw new Error('本次资料超过 512 MB，请先按分类分批导出并整理资料。');
     const parts = [];
     for (let start = 0; start < text.length;) {
-      let end = Math.min(start + PART_CHARS, text.length);
+      let end = Math.min(start + (start ? PART_CHARS : first), text.length);
       if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
+      if (!start && offset >= 0) layout = { offset, first: end };
       const content = text.slice(start, end), hash = sha256(content);
       parts.push(hash); blocks.set(hash, { format: 'momenttheatre-part', version: 1, content }); start = end;
     }
     return parts;
   };
-  const document = split(JSON.stringify(data));
+  const document = split(JSON.stringify(data), true);
   const images = Object.fromEntries([...assets].map(([hash, url]) => [hash, split(url)]));
   const manifest = { format: 'momenttheatre-bundle', version: 2, kind, document, images, bytes: total };
   manifest.checksum = sha256(canonical(manifest));
   validateBundle(manifest, kind);
-  return { manifest, blocks };
+  return { manifest, blocks, layout };
 }
 export function validateBundle(manifest, kind) {
   if (!manifest || typeof manifest !== 'object') fail();
@@ -48,7 +59,7 @@ export function validatePart(part, hash) {
   if (part?.format !== 'momenttheatre-part' || part.version !== 1 || typeof part.content !== 'string' || part.content.length > PART_CHARS || sha256(part.content) !== hash) fail();
   return part.content;
 }
-export async function unpackBundle(manifest, kind, readPart) {
+export async function unpackBundle(manifest, kind, readPart, onLayout) {
   const hashes = validateBundle(manifest, kind), blocks = new Map(); let actual = 0;
   let loaded = 0;
   for (const hash of hashes) {
@@ -63,7 +74,12 @@ export async function unpackBundle(manifest, kind, readPart) {
     return parts.join('');
   };
   let data;
-  try { data = JSON.parse(join(manifest.document)); } catch { fail(); }
+  const document = join(manifest.document);
+  try { data = JSON.parse(document); } catch { fail(); }
+  if (onLayout) {
+    const offset = document.indexOf(',"stories":');
+    onLayout(offset < 0 ? null : { offset, first: blocks.get(manifest.document[0]).length });
+  }
   const refs = avatarReferences(data), assets = new Map();
   if (refs.size !== Object.keys(manifest.images).length) fail();
   for (const [hash, list] of Object.entries(manifest.images)) {

@@ -113,6 +113,12 @@ button:hover{background:transparent}.primary:hover{background:var(--ink);opacity
 
 /* Startup stays readable before the library is available. */
 .startup-message{white-space:pre-wrap;overflow-wrap:anywhere}.startup-page{max-width:680px}
+.migration-guide{margin-inline:auto;overflow-wrap:anywhere}
+.migration-guide ol{padding:0;list-style:none;counter-reset:step}
+.migration-guide li{counter-increment:step;position:relative;margin:9px 0;padding:12px 14px 12px 46px;background:var(--wash);border-radius:6px}
+.migration-guide li::before{content:counter(step);position:absolute;left:13px;top:12px;width:23px;line-height:23px;text-align:center;border:1px solid var(--line);border-radius:50%}
+.migration-guide li p{margin:3px 0 0;font-size:13px;line-height:1.55}
+.migration-guide .actions{flex-wrap:wrap}
 
 .sticker-batch-picks{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.sticker-batch-picks button{padding:8px;min-height:56px}.sticker-batch-picks button[aria-pressed=true]{border-color:var(--ink);background:var(--wash)}.sticker-batch-picks .sticker-thumbnail{width:48px;height:48px;max-width:100%;margin:auto}.sticker-batch-body{min-width:0}
 .sticker-image-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}.sticker-image-heading>.text-button{flex-shrink:0;padding-top:0;padding-bottom:0}

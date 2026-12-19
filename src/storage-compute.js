@@ -1,8 +1,10 @@
+import { prepareTavernSave } from './tavern-calculation.js';
 import {packAvatars,avatarHash} from './avatar-assets.js';
 import {encodeRecords,canonicalEqual,digest} from './storage-records.js';
 
 // Pure calculations only: workers never open the database or confirm a version.
 export function storageCalculation(kind,value){
+  if(kind==='tavern')return prepareTavernSave(value);
   if(kind==='equal')return canonicalEqual(value.a,value.b);
   if(kind==='digest')return digest(value);
   if(kind==='records'){

@@ -874,8 +874,14 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
   }
   async function commitScripts(collections) {
     if (task) throw new Error('请等待当前生成完成，再保存或删除剧本。');
-    await persist();
     if (collections.scripts) collections = {...collections,settings:catalogSettings(state,'scripts',collections.scripts.flatMap(item=>item.tags))};
+    if (store.tavern) {
+      clearTimeout(saveTimer); saveTimer = null; saveAgain = false;
+      await backgroundSave;
+      await persist(collections);
+      return;
+    }
+    await persist();
     await store.save({ ...state, ...collections });
     Object.assign(state, collections);
   }
@@ -911,15 +917,30 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
       button('删除草稿', () => { pop.close(); confirm('删除剧本草稿', '删除这份未完成的编辑？已保存的剧本不受影响。', async () => {
         await commitScripts({ scriptDrafts: state.scriptDrafts.filter(d => d.id !== draft.id) });
       }); }),
-      button('关闭', () => pop.close()), button('保存', () => action(async () => {
-        pop.inert = true;
-        try {
-          const next = saveScriptDraft(state, draft.id);
-          await commitScripts({ scripts: next.scripts, scriptDrafts: next.scriptDrafts });
-          pop.close(); render(); notify('剧本已保存。');
-        } catch (e) { error.hidden = false; error.textContent = e.message; report(e, '保存剧本'); }
-        finally { pop.inert = false; }
-      }), { class: 'primary' })], 'script-editor');
+      button('关闭', () => pop.close()), button('保存', event => {
+        const save = event.currentTarget;
+        return action(async () => {
+          pop.inert = true;
+          save.textContent = '保存中…';
+          error.hidden = true;
+          try {
+            clearTimeout(saveTimer); saveTimer = null;
+            // Let the status paint before taking the save snapshot.
+            await new Promise(resolve => setTimeout(resolve, 32));
+            if (disposed) return;
+            const next = saveScriptDraft(state, draft.id);
+            await commitScripts({ scripts: next.scripts, scriptDrafts: next.scriptDrafts });
+            pop.close(); render(); notify('剧本已保存。');
+          } catch (e) {
+            error.hidden = false; error.textContent = e.message; report(e, '保存剧本');
+          } finally {
+            pop.inert = false;
+            save.textContent = '保存';
+            if (pop.open && inputDirty && !store.failed && !saveTimer) scheduleSave();
+          }
+        });
+      }, { class: 'primary' })], 'script-editor');
+    pop.addEventListener('cancel', event => { if (pop.inert) event.preventDefault(); });
     title.focus();
   }
   function importScripts() {
@@ -1633,7 +1654,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
     return new Promise(resolve => {
       const consent = el('input', { type: 'checkbox', disabled: true });
       const error = el('p', { role: 'alert' });
-      const proceed = button(cleanup ? '永久清理本机旧库' : '开始迁移', () => {
+      const proceed = button(cleanup ? '永久清理本机旧库' : '下一步，核对数量', () => {
         if (consent.checked && !consent.disabled) pop.close('approved');
       }, { class: 'primary', disabled: true });
       consent.addEventListener('change', () => { proceed.disabled = !consent.checked; });
@@ -1644,12 +1665,12 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
           error.textContent = differences ? '请在下载列表确认 ZIP 已保存。' : '请在下载列表确认 ZIP 已保存，再勾选下方选项。';
         } catch { error.textContent = '无法生成备份，操作已暂停。'; }
       }, { class: 'outline' });
-      const pop = popup(cleanup ? '清理本机旧资料' : '迁移到酒馆', el('div', { class: 'prompt-review' },
+      const pop = popup(cleanup ? '清理本机旧资料' : '备份浏览器全部资料', el('div', { class: 'prompt-review' },
         el('strong', {}, '当前浏览器'), el('p', {}, librarySummary(data)),
         store?.tavern ? [el('strong', {}, '酒馆资料库'), el('p', {}, librarySummary(state))] : null,
         el('p', {}, cleanup
           ? '永久删除这个浏览器中当前账号的瞬息旧库，包括历史版本、图片和同步恢复记录。ZIP 仅包含旧库当前资料。酒馆资料、其他账号、其他浏览器和独立 API 密钥不受影响。'
-          : '已有酒馆库会先预览合并。迁移完成后自动使用酒馆库，本机旧资料需另行清理。作品快照可能包含预设、角色、世界书和聊天。只在可信服务器上继续。'),
+          : '下载并核对 ZIP 后，下一步预览数量，再次确认后才会上传。本机旧资料需另行清理。作品快照可能包含预设、角色、世界书和聊天。只在可信服务器上继续。'),
         differences ? el('strong', {}, '两端仍有不同的资料。请先核对迁入预览，避免将已修改或已删除的内容重复迁入。') : null,
         cleanup ? button('下载当前酒馆 ZIP', () => {
           try { download(libraryBackup(state), '瞬息-当前酒馆-' + Date.now() + '.zip', 'application/zip'); }
@@ -1681,9 +1702,33 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
       const server = store?.tavern ? store : null;
       if (server?.failed) throw Error('请先重试保存酒馆资料。');
       if (server) await server.assertCurrent();
-      const source = await openLegacy(libraryLocation);
+      let source;
+      try { source = await openLegacy(libraryLocation); }
+      catch (error) {
+        if (ready || cleanup || error.code !== 'NO_LEGACY' && !firstHead) throw error;
+        const temporary = error.code !== 'NO_LEGACY';
+        if (!await confirmDestination(null, !!firstHead, temporary)) { pop.close(); return; }
+        const next = await trialStore();
+        const data = firstHead ? await next.open() : (await next.migrate(emptyState(), () => {
+          if (disposed) throw Error('已关闭瞬息。');
+        }, undefined, undefined, null)).data;
+        await initialize(false, false, 'tavern', { store: next, data });
+        if (ready && !temporary && !await preference.complete()) notify('本机无法记录完成状态，刷新后可能再次提示。');
+        pop.close();
+        return;
+      }
       try {
         const snapshot = source.data;
+        if (!ready && firstHead && preference.read() === 'migrated:' + source.receipt) {
+          if (!await confirmDestination(null, true)) { pop.close(); return; }
+          await source.check();
+          const next = await trialStore();
+          const data = await next.open();
+          await initialize(false, false, 'tavern', { store: next, data });
+          if (ready && !await preference.complete()) notify('本机无法记录完成状态，刷新后可能再次提示。');
+          pop.close();
+          return;
+        }
         const check = async () => {
           if (disposed) throw Error('已关闭瞬息。');
           await source.check();
@@ -1706,14 +1751,18 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
         }
         info.textContent = '正在检查酒馆资料库…';
         const next = await trialStore(text => { info.textContent = text; });
-        const result = await next.migrate(snapshot, check, undefined,
-          (report, remote, data, revision) => confirmMerge(report, remote, data, revision, snapshot), server?.head ?? null);
+        const expected = server?.head ?? (ready ? null : firstHead);
+        const result = await next.migrate(snapshot, check, async candidate => {
+          if (!expected && !await confirmDestination(snapshot, false, false, candidate)) throw Object.assign(Error('已取消迁移。'), { code: 'MERGE_CANCELLED' });
+        }, (report, remote, data, revision) => confirmMerge(report, remote, data, revision, snapshot), expected);
         preference?.migrated(source.receipt);
         next.progress = () => {};
         await initialize(false, false, 'tavern', { store: next, data: result.data });
         if (!ready) { pop.close(); return; }
+        const remembered = preview || await preference.complete();
         const outcome = result.unchanged ? '核对完成，酒馆库未修改' : result.merged ? '合并完成' : '迁移完成';
-        info.textContent = outcome + ' · ' + librarySummary(result.data) + '。已自动进入酒馆资料库。核对无误后，可在设置里清理本机旧资料。';
+        info.textContent = outcome + ' · ' + librarySummary(result.data) + '。已自动进入酒馆资料库。核对无误后，可在设置里清理本机旧资料。' +
+          (remembered ? '' : '本机无法保存完成标记，刷新后可能再次提示。');
       } finally { await source.close(); }
     };
     try {
@@ -1731,7 +1780,8 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
   function refreshTrialStatus() {
     if (!store?.tavern || !store.health.writable) return;
     const pending = inputDirty || store.pending || store.sequence !== store.persistedSequence;
-    const label = store.failed ? '尚未保存到酒馆，关闭可能丢失。' : pending ? '酒馆资料库 · 待保存' : '酒馆资料库 · 已保存到酒馆';
+    const label = store.failed ? '尚未保存到酒馆，关闭可能丢失。'
+      : store.pending ? '酒馆资料库 · 保存中…' : pending ? '酒馆资料库 · 待保存' : '酒馆资料库 · 已保存到酒馆';
     trialStatus.replaceChildren(el('span', {}, preview ? '模拟 · ' + label : label));
     if (store.failed) trialStatus.append(
       button('重试保存', () => action(() => persist()), { class: 'text-button' }),
@@ -1937,34 +1987,40 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
     autoSync.wake();
   }
   }
-  function showFirstRun() {
-    const create = () => {
-      const warning = el('p', {}, '只在当前酒馆账号新建空库。若已有本机旧资料，建议取消并先迁移。');
-      const start = button('确认新建', async () => {
-        if (busyAction) return;
-        busyAction = true;
-        pop.inert = true;
-        try {
-          const next = await trialStore();
-          const { data } = await next.migrate(emptyState(), () => {
-            if (disposed) throw Error('已关闭瞬息。');
-          }, undefined, undefined, null);
-          pop.close();
-          await initialize(false, false, 'tavern', { store: next, data });
-        } catch (error) { warning.textContent = errorRecord(error, '新建', host.getKey()).message; }
-        finally { busyAction = false; pop.inert = false; }
-      }, { class: 'primary' });
-      const pop = popup('新建酒馆资料库', warning, [button('取消', () => pop.close()), start]);
-      pop.addEventListener('cancel', e => { if (pop.inert) e.preventDefault(); });
-    };
-    content.replaceChildren(el('section', { class: 'page startup-page' },
-      el('h1', {}, '开始使用酒馆资料库'),
-      el('p', {}, '当前账号还没有酒馆资料库。旧用户请在原浏览器迁移资料，新用户可直接新建。'),
-      el('p', {}, '今后会自动打开并保存到当前酒馆账号。请仅在可信的服务器上使用。'),
+  let firstHead = null;
+  function showFirstRun(head) {
+    firstHead = head;
+    content.replaceChildren(el('section', { class: 'page startup-page migration-guide' },
+      el('h1', {}, '瞬息 1.3.0 · 存储重构'),
+      el('p', {}, '瞬息已升级存储方式。今后，番外、剧本和设置将保存在当前酒馆账号的部署空间。请在每个存有旧资料的浏览器上分别完成以下步骤。'),
+      el('ol', { class: 'prompt-review' },
+        el('li', {}, el('strong', {}, '进入浏览器资料库，下载完整备份'), el('p', {}, '确认 ZIP 已保存。未完成备份时不会上传旧资料。')),
+        el('li', {}, el('strong', {}, '核对迁移数量'), el('p', {}, head ? '已找到酒馆资料库。请对照两端数量，检查新增、跳过和保留副本的作品。' : '将核对当前浏览器的资料以及迁入酒馆后的预计数量。')),
+        el('li', {}, el('strong', {}, '再次确认迁移或合并'), el('p', {}, '确认后写入酒馆，重新读取并校验。成功后会自动进入，以后无需再选库。'))),
+      el('p', {}, '请先关闭其他编辑页面。新用户也请先检查本机，空库无需备份。不确定如何操作时，请前往社区获取帮助。'),
       el('div', { class: 'actions' },
-        button('迁移本机旧资料', () => legacyOperation(false), { class: 'primary' }),
-        button('新建酒馆资料库', create, { class: 'outline' }),
+        button('进入浏览器资料库', () => legacyOperation(false), { class: 'primary' }),
+        button('暂不迁移', () => dialog.close(), { class: 'outline' }),
         button('重新检查', () => initialize(), { class: 'outline' }))));
+  }
+  function confirmDestination(data, existing = false, unavailable = false, candidate = null) {
+    if (disposed) return false;
+    return new Promise(resolve => {
+      const message = data ? '核对无误后，确认将这份资料迁入当前酒馆。原浏览器资料不会自动删除。'
+        : unavailable ? '本机旧资料无法读取。可以暂时进入已验证的酒馆库，本次不会标记迁移完成。'
+        : existing ? '本机没有待迁移的资料。将直接使用当前账号已有的酒馆资料库。'
+        : '本机没有待迁移的资料。确认后将在当前账号新建酒馆资料库。';
+      const pop = popup(data ? '核对迁移数量' : '确认资料库', el('div', { class: 'prompt-review' },
+        el('p', {}, message), data ? [el('strong', {}, '浏览器资料'), el('p', {}, librarySummary(data)),
+          el('strong', {}, '预计迁入酒馆'), el('p', {}, librarySummary(candidate))] : null),
+      [button('取消', () => pop.close()), button(data ? '确认迁移' : existing ? '进入酒馆资料库' : '确认新建',
+        () => pop.close('approved'), { class: 'primary' })]);
+      legacyDialog = pop;
+      pop.addEventListener('close', () => {
+        legacyDialog = null;
+        resolve(!disposed && pop.returnValue === 'approved');
+      }, { once: true });
+    });
   }
   function renderStartup() {
     if (disposed) return;
@@ -2007,9 +2063,12 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
         if (host.tavernFiles && !preview && !prepared) {
           const next = await trialStore();
           const head = await next.index();
-          if (!head) {
-            if (usedTavern || preference.read() || target === 'tavern') throw Error('无法找到曾经使用的酒馆资料库，请核对账号、地址和服务器文件后重试。');
-            showFirstRun();
+          const completed = usedTavern || await preference.completed();
+          if (!head && (completed || preference.read() || target === 'tavern')) {
+            throw Error('无法找到曾经使用的酒馆资料库，请核对账号、地址和服务器文件后重试。');
+          }
+          if (!head || !completed) {
+            showFirstRun(head);
             return;
           }
           prepared = { store: next, data: await next.open() };

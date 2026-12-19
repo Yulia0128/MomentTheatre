@@ -5,13 +5,52 @@ import { completeTransaction, writeTransaction } from './storage-idb.js';
 
 const changed = () => Error('本机旧资料或输入草稿已变化，请关闭其他页面，重新核对并备份。');
 
-// The server head is authoritative. This hint only protects against treating a
-// missing head as a new account and hides completed cleanup on this browser.
+// If localStorage is full, keep only a per-account completion bit in a
+// separate database. It never constitutes proof that a server library exists.
+async function completionBit(key, write) {
+  const name = 'shunxi-migration-130';
+  try {
+    const factory = globalThis.indexedDB;
+    if (!factory || !write && factory.databases && !(await factory.databases()).some(db => db.name === name)) return false;
+    return await new Promise(resolve => {
+      const request = factory.open(name, 1);
+      let abandoned = false;
+      request.onblocked = request.onerror = () => { abandoned = true; resolve(false); };
+      request.onupgradeneeded = () => {
+        if (abandoned) request.transaction.abort();
+        else request.result.createObjectStore('completed');
+      };
+      request.onsuccess = () => {
+        const db = request.result;
+        try {
+          if (abandoned) return;
+          const tx = db.transaction('completed', write ? 'readwrite' : 'readonly');
+          const store = tx.objectStore('completed');
+          const result = write ? store.put(true, key) : store.get(key);
+          tx.oncomplete = () => resolve(write || result.result === true);
+          tx.onerror = tx.onabort = () => resolve(false);
+        } catch { resolve(false); }
+        finally { db.close(); }
+      };
+    });
+  } catch { return false; }
+}
 export function tavernPreference(scope, storage) {
   const key = 'shunxi:' + scope + ':tavern-test1';
   return {
     read() {
       try { return storage?.getItem(key); } catch { return null; }
+    },
+    async completed() {
+      try { if (storage?.getItem(key + ':onboarding-130') === 'done') return true; } catch { /* Try IndexedDB. */ }
+      return completionBit(key, false);
+    },
+    async complete() {
+      try {
+        storage?.setItem(key + ':onboarding-130', 'done');
+        if (storage?.getItem(key + ':onboarding-130') === 'done') return true;
+      } catch { /* Try IndexedDB. */ }
+      return completionBit(key, true);
     },
     migrated(receipt) {
       try { storage?.setItem(key, 'migrated:' + receipt); } catch { /* Recompare if storage is full. */ }
@@ -32,7 +71,10 @@ export async function openLegacy(location, factory = globalThis.indexedDB) {
     const journal = location.storage.getItem(source.journalKey);
     const data = await source.open({ deferInputSave: true });
     if (!source.health.writable) throw Error('本机旧库需要恢复，已停止迁移和清理。');
-    if (!source.versions.current) throw Error('当前浏览器没有可迁移或清理的已保存旧资料。');
+    if (!source.versions.current) {
+      if (journal !== null) throw changed();
+      throw Object.assign(Error('当前浏览器没有可迁移或清理的已保存旧资料。'), { code: 'NO_LEGACY' });
+    }
     if (journal !== null && !source.recoveredCheckpoint) throw changed();
     const token = source.versions.current.token;
     const checkLocal = () => {
