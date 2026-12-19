@@ -137,7 +137,7 @@ export class TavernStore {
   }
   async open() {
     const head = await this.index();
-    if (!head) throw Error('还没有酒馆测试库。请先打开浏览器资料，在设置里迁移。');
+    if (!head) throw Error('未找到已使用的酒馆资料库，请核对账号和服务器后重试。');
     const { record, data, prompts } = await this.revision(head.current);
     if (record.parent !== head.previous || record.revision !== head.revision || !canonicalEqual(await this.index(), head)) throw conflict();
     this.head = head;
@@ -165,6 +165,12 @@ export class TavernStore {
     if (!canonicalEqual(await this.index(), next)) throw conflict();
     this.head = next;
   }
+  enableEditing() {
+    if (!this.head || this.closed || this.health.kind !== 'reader') throw conflict();
+    // Opening another tab must not claim the writer slot. commit() checks the
+    // exact head before saving and publishes the new writer with the edit.
+    this.health = { kind: 'healthy', writable: true };
+  }
   async takeOver() {
     if (!this.head || this.health.kind !== 'reader') throw conflict();
     await this.publish({ ...this.head, writer: this.writer });
@@ -187,8 +193,9 @@ export class TavernStore {
     }
     return clean;
   }
-  async migrate(source, checkSource, beforeUpload, confirmMerge) {
+  async migrate(source, checkSource, beforeUpload, confirmMerge, expectedHead) {
     const existing = await this.index();
+    if (expectedHead !== undefined && !canonicalEqual(existing, expectedHead)) throw conflict();
     if (this.head || (existing && !confirmMerge)) throw Error('已有酒馆测试库，已阻止重复迁移。请打开现有副本核对。');
     let candidate = source;
     if (existing) {
@@ -249,7 +256,7 @@ export class TavernStore {
     if (!this.health.writable) return Promise.reject(conflict());
     const snapshot = clone(state), sequence = this.sequence;
     const result = this.queue.then(async () => {
-      if (this.head.writer !== this.writer) throw conflict();
+      if (!this.head) throw conflict();
       await this.commit(await this.prepare(snapshot));
       this.persistedSequence = sequence;
     });
