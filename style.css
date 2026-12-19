@@ -119,6 +119,19 @@ button:hover{background:transparent}.primary:hover{background:var(--ink);opacity
 .migration-guide li::before{content:counter(step);position:absolute;left:13px;top:12px;width:23px;line-height:23px;text-align:center;border:1px solid var(--line);border-radius:50%}
 .migration-guide li p{margin:3px 0 0;font-size:13px;line-height:1.55}
 .migration-guide .actions{flex-wrap:wrap}
+@media(max-width:370px){.migration-guide h1{font-size:22px;letter-spacing:.02em}}
+.storage-heading{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:4px 12px;margin-bottom:14px}
+.storage-heading h2{margin:0}
+.storage-counts{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:14px;line-height:1.55}
+.storage-counts span{white-space:nowrap}
+.storage-panel .backup-actions{display:grid;grid-template-columns:1fr 1.28fr 1fr;max-width:420px;gap:6px;margin:16px 0 8px}
+.storage-panel .backup-actions button{min-width:0;border-color:var(--line);padding:9px 3px;font-size:13px;letter-spacing:0}
+.storage-panel .backup-actions button:hover{background:var(--wash)}
+.storage-panel>p.muted{font-size:13px;margin:8px 0 0}
+.storage-panel .legacy-actions{margin-top:16px;align-items:center}
+button.cleanup-danger,button.cleanup-danger:hover{color:#fff;background:#ae3436;border-color:#ae3436;padding:9px 14px}
+button.cleanup-danger:hover:not(:disabled){background:#92272a;border-color:#92272a}
+button.cleanup-danger:disabled{opacity:.5}
 
 .sticker-batch-picks{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.sticker-batch-picks button{padding:8px;min-height:56px}.sticker-batch-picks button[aria-pressed=true]{border-color:var(--ink);background:var(--wash)}.sticker-batch-picks .sticker-thumbnail{width:48px;height:48px;max-width:100%;margin:auto}.sticker-batch-body{min-width:0}
 .sticker-image-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}.sticker-image-heading>.text-button{flex-shrink:0;padding-top:0;padding-bottom:0}

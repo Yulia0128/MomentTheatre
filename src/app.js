@@ -1578,22 +1578,15 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
           r.details.map(text => el('p', {}, text)), r.added + r.copies > 100 ? el('small', {}, '仅展示前 100 项标题') : null)
           : el('p', {}, summary);
       });
-      const status = el('p', { role: 'status' });
       const pop = popup('合并预览', el('div', { class: 'prompt-review' },
         el('strong', {}, '酒馆 · 第 ' + revision + ' 版'), el('p', {}, librarySummary(remote)),
         el('strong', {}, '当前浏览器'), el('p', {}, librarySummary(local)),
         el('div', { class: 'prompt-review-group' }, rows),
         el('strong', {}, report.unchanged ? '没有需要写入的变化' : '合并后'), el('p', {}, librarySummary(result)),
         report.archived ? el('p', {}, '未收藏番外最多 10 篇。本机超出的 ' + report.archived + ' 篇会收藏到「迁入待整理」。') : null,
-        report.converted ? el('p', {}, '两端番外设定不同，本机设定保留在「新建剧本 → 迁入的番外设定」。') : null,
         report.imported.length ? el('p', {}, '还会迁入本机的' + report.imported.join('、') + '。') : null,
         report.left.length ? el('p', {}, report.left.join('、') + '仅保留在原浏览器和本机备份中。') : null,
-        el('p', {}, '同一份作品完全相同就跳过，有改动就保留两份。不同编号的同名作品会分别保留。沿用酒馆的连接、人物、外观和其他设置。旧库中的作品可能会被重新加入。'),
-        el('p', {}, '请先关闭其他编辑页。合并完成后，其他设备请重新打开瞬息。'),
-        button('下载合并前的酒馆备份', () => {
-          try { download(libraryBackup(remote), '瞬息-合并前酒馆-' + Date.now() + '.zip', 'application/zip'); }
-          catch { status.textContent = '备份生成失败，请取消并另行备份。'; }
-        }, { class: 'outline' }), status),
+        el('p', {}, '请先关闭其他编辑页。合并完成后，其他设备请重新打开瞬息。')),
       [button('取消', () => pop.close()), button(report.unchanged ? '完成核对' : '确认合并',
         () => pop.close('approved'), { class: 'primary' })]);
       mergeDialog = pop;
@@ -1607,27 +1600,36 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
     const { remote, account } = await host.tavernFiles();
     return new TavernStore(remote, { account, key: () => host.getKey(), progress, confirmPrompts });
   }
-  function librarySummary(data) {
+  function libraryCounts(data) {
     const chapters = data.stories.reduce((sum, story) => sum + story.chapters.length, 0);
-    return data.stories.length + ' 篇番外（' + chapters + ' 节） · ' + data.scripts.length + ' 份剧本 · ' + data.scriptDrafts.length + ' 份剧本草稿 · ' + data.categories.length + ' 个分类';
+    return [data.stories.length + ' 篇番外（' + chapters + ' 节）', data.scripts.length + ' 份剧本',
+      data.scriptDrafts.length + ' 份剧本草稿', data.categories.length + ' 个分类'];
+  }
+  function librarySummary(data) {
+    return libraryCounts(data).join(' · ');
   }
   let legacyDialog = null, cleanedHere = false, usedTavern = false;
-  function storagePanel() {
+  function storagePanel(restore) {
     const trial = store.tavern;
-    const cleaned = cleanedHere || preference?.read() === 'cleaned';
-    return el('section', { class: 'settings-group' }, el('h2', {}, '数据与存储'),
-      el('p', {}, trial ? '酒馆资料库 · 第 ' + store.head.revision + ' 版' : '当前存储位置 · 浏览器'),
-      el('p', { class: 'muted' }, librarySummary(state)),
-      preview ? el('p', { class: 'muted' }, '模拟酒馆只在本页有效，刷新后测试副本消失。') : null,
-      trial ? el('p', { class: 'muted' }, '自动保存到当前酒馆账号。请勿同时编辑，换设备前请等到「已保存到酒馆」。') : null,
-      trial && !preview ? el('p', { class: 'muted' }, cleaned ? '本机旧资料已清理。' : '这台设备还有未迁入的旧资料？请先迁入并核对，再清理本机旧库。') : null,
-      el('div', { class: 'actions' },
-        trial ? button('下载上一版', () => action(async () => {
-          const { data } = await store.revision(store.head.previous);
-          download(libraryBackup(data), '瞬息-酒馆上一版.zip', 'application/zip');
-        }), { disabled: !store.head.previous }) : null,
-        !trial || !preview && !cleaned ? button(trial ? '迁入本机旧资料' : '迁移到酒馆', () => legacyOperation(false), { class: 'outline' }) : null,
-        trial && !preview && !cleaned ? button('清理本机旧资料', () => legacyOperation(true), { class: 'outline' }) : null));
+    const local = preference?.read();
+    const canClean = trial && !preview && !cleanedHere && local !== 'cleaned';
+    const drafts = state.stories.filter(story => !story.saved && story.chapters.length).length;
+    const metrics = libraryCounts(state);
+    metrics.splice(1, 0, drafts + ' 篇番外草稿');
+    return el('section', { class: 'settings-group storage-panel' },
+      el('div', { class: 'storage-heading' }, el('h2', {}, '数据与存储'),
+        el('small', {}, trial ? '酒馆资料库 · 第 ' + store.head.revision + ' 版' : '浏览器资料库')),
+      el('div', { class: 'storage-counts' }, metrics.map(text => el('span', {}, text))),
+      el('div', { class: 'actions backup-actions' },
+        button('分类导出', exportCategories),
+        button('备份全部资料', () => action(async () => download(libraryBackup(state, store.health),
+          '瞬息-备份-' + new Date().toISOString().slice(0, 10) + '.zip', 'application/zip'))),
+        button('恢复备份', () => restore.click(), { disabled: Boolean(task) })), restore,
+      el('p', { class: 'muted' }, '请定期备份全部资料，尤其是在重要修改前。'),
+      !trial && host.tavernFiles ? button('迁移到酒馆', () => legacyOperation(false), { class: 'outline' }) : null,
+      canClean ? el('div', { class: 'actions legacy-actions' },
+        !local?.startsWith('migrated:') ? button('迁入本机旧资料', () => legacyOperation(false), { class: 'outline' }) : null,
+        button('清理本机旧资料', () => legacyOperation(true), { class: 'cleanup-danger' })) : null);
   }
   async function freezeStorage(operation) {
     if (task || editing || sync?.running || restoringBackup) throw Error('请先结束生成、编辑和同步。');
@@ -1649,28 +1651,27 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
       }
     }
   }
-  function requireBackup(data, cleanup, differences) {
+  function confirmBackup(data, cleanup, differences) {
     if (disposed) return false;
     return new Promise(resolve => {
-      const consent = el('input', { type: 'checkbox', disabled: true });
+      const consent = el('input', { type: 'checkbox' });
       const error = el('p', { role: 'alert' });
       const proceed = button(cleanup ? '永久清理本机旧库' : '下一步，核对数量', () => {
-        if (consent.checked && !consent.disabled) pop.close('approved');
-      }, { class: 'primary', disabled: true });
+        if (consent.checked && !differences) pop.close('approved');
+      }, { class: cleanup ? 'cleanup-danger' : 'primary', disabled: true });
       consent.addEventListener('change', () => { proceed.disabled = !consent.checked; });
       const backup = button('下载本机旧资料 ZIP', () => {
         try {
           download(libraryBackup(data), '瞬息-本机旧资料-' + Date.now() + '.zip', 'application/zip');
-          consent.disabled = false;
-          error.textContent = differences ? '请在下载列表确认 ZIP 已保存。' : '请在下载列表确认 ZIP 已保存，再勾选下方选项。';
-        } catch { error.textContent = '无法生成备份，操作已暂停。'; }
+          error.textContent = '请在下载列表确认 ZIP 已保存。';
+        } catch { error.textContent = '备份生成失败，请确认已有可用备份后再继续。'; }
       }, { class: 'outline' });
-      const pop = popup(cleanup ? '清理本机旧资料' : '备份浏览器全部资料', el('div', { class: 'prompt-review' },
+      const pop = popup(cleanup ? '清理本机旧资料' : '确认本机备份', el('div', { class: 'prompt-review' },
         el('strong', {}, '当前浏览器'), el('p', {}, librarySummary(data)),
         store?.tavern ? [el('strong', {}, '酒馆资料库'), el('p', {}, librarySummary(state))] : null,
         el('p', {}, cleanup
           ? '永久删除这个浏览器中当前账号的瞬息旧库，包括历史版本、图片和同步恢复记录。ZIP 仅包含旧库当前资料。酒馆资料、其他账号、其他浏览器和独立 API 密钥不受影响。'
-          : '下载并核对 ZIP 后，下一步预览数量，再次确认后才会上传。本机旧资料需另行清理。作品快照可能包含预设、角色、世界书和聊天。只在可信服务器上继续。'),
+          : '已有最新备份可直接勾选。下一步核对数量，确认后才上传。作品快照可能包含预设、角色、世界书和聊天，请仅在可信酒馆上继续。'),
         differences ? el('strong', {}, '两端仍有不同的资料。请先核对迁入预览，避免将已修改或已删除的内容重复迁入。') : null,
         cleanup ? button('下载当前酒馆 ZIP', () => {
           try { download(libraryBackup(state), '瞬息-当前酒馆-' + Date.now() + '.zip', 'application/zip'); }
@@ -1678,8 +1679,8 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
         }, { class: 'outline' }) : null,
         preview ? el('p', {}, '模拟酒馆刷新后会清空。') : null, backup, error,
         differences ? null : el('label', { class: 'check-row' }, consent, cleanup
-          ? '我已核对酒馆资料并保存本机 ZIP，已关闭其他页面，了解删除无法撤销'
-          : '我已保存本机 ZIP，信任当前酒馆并已关闭其他编辑页')),
+          ? '我已核对酒馆资料、备份本机旧资料并关闭其他页面，了解删除无法撤销'
+          : '我已备份全部资料，信任当前酒馆并已关闭其他编辑页')),
       [button('取消', () => pop.close()), differences ? null : proceed]);
       legacyDialog = pop;
       pop.addEventListener('close', () => {
@@ -1736,7 +1737,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
         const verified = cleanup && await server.load();
         const differences = cleanup && preference.read() !== 'migrated:' + source.receipt &&
           !mergeTavernLibraries(verified, tavernState(snapshot, host.getKey(), true, new Map())).report.unchanged;
-        if (!await requireBackup(snapshot, cleanup, differences)) { pop.close(); return; }
+        if (!await confirmBackup(snapshot, cleanup, differences)) { pop.close(); return; }
         await check();
         if (cleanup) {
           const complete = await source.clear(async () => {
@@ -1893,10 +1894,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
         el('div', { class: 'parameter-pair reply-parameters' }, settingNumber('最大回复token', 'maxTokens', 128, 200000), el('label', { class: 'stream-setting' }, el('input', { type: 'checkbox', checked: s.stream, onChange: e => update('stream', e.target.checked) }), el('span', {}, '流式传输')))),
       el('section', { class: 'settings-group' }, el('h2', {}, 'API'), dropdownField('生成连接', apiChoice), apiFields, apiActions, connectionStatus),
       stickerLibrary(),
-      el('section', { class: 'settings-group' }, el('h2', {}, '备份'),
-        el('div', { class: 'actions' }, button('分类导出', exportCategories), button('备份全部资料', () => action(async () => download(libraryBackup(state,store.health), `瞬息-备份-${new Date().toISOString().slice(0, 10)}.zip`, 'application/zip'))), button('恢复备份', () => restore.click(), { disabled: Boolean(task) })), restore,
-        el('p', { class: 'muted' }, '请养成定期备份的习惯，重要修改前建议先备份全部资料。')),
-      host.tavernFiles ? storagePanel() : null,
+      storagePanel(restore),
       store.tavern ? null : el('section', { class: 'settings-group' }, el('h2', {}, '云同步'), syncPanel()),
       el('section', { class: 'settings-group update-group' }, el('h2', {}, '更新'), el('p', {}, `当前版本 · ${VERSION}`), el('p', { class: 'muted' }, '酒馆存储测试版 · 同一账号请勿同时编辑。'), button('检查更新', () => action(async () => { notify('正在检查更新…'); notify(await host.checkUpdate()); }))),
       el('section', { class: 'settings-group' }, el('div', { class: 'error-heading' }, el('h2', {}, '报错记录'), button('复制存储诊断', () => copyLibraryDiagnostic(store.journalDiagnostic(state)), { class: 'text-button storage-diagnostic' })), el('div', { class: 'error-list', 'aria-live': 'polite' }, errorRows())));
@@ -1994,14 +1992,13 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
       el('h1', {}, '瞬息 1.3.0 · 存储重构'),
       el('p', {}, '瞬息已升级存储方式。今后，番外、剧本和设置将保存在当前酒馆账号的部署空间。请在每个存有旧资料的浏览器上分别完成以下步骤。'),
       el('ol', { class: 'prompt-review' },
-        el('li', {}, el('strong', {}, '进入浏览器资料库，下载完整备份'), el('p', {}, '确认 ZIP 已保存。未完成备份时不会上传旧资料。')),
+        el('li', {}, el('strong', {}, '进入浏览器资料库，确认备份'), el('p', {}, '请备份全部资料。已有最新备份可直接勾选，无需重复下载。')),
         el('li', {}, el('strong', {}, '核对迁移数量'), el('p', {}, head ? '已找到酒馆资料库。请对照两端数量，检查新增、跳过和保留副本的作品。' : '将核对当前浏览器的资料以及迁入酒馆后的预计数量。')),
         el('li', {}, el('strong', {}, '再次确认迁移或合并'), el('p', {}, '确认后写入酒馆，重新读取并校验。成功后会自动进入，以后无需再选库。'))),
       el('p', {}, '请先关闭其他编辑页面。新用户也请先检查本机，空库无需备份。不确定如何操作时，请前往社区获取帮助。'),
       el('div', { class: 'actions' },
         button('进入浏览器资料库', () => legacyOperation(false), { class: 'primary' }),
-        button('暂不迁移', () => dialog.close(), { class: 'outline' }),
-        button('重新检查', () => initialize(), { class: 'outline' }))));
+        button('暂不迁移', () => dialog.close(), { class: 'outline' }))));
   }
   function confirmDestination(data, existing = false, unavailable = false, candidate = null) {
     if (disposed) return false;
@@ -2067,6 +2064,8 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
           if (!head && (completed || preference.read() || target === 'tavern')) {
             throw Error('无法找到曾经使用的酒馆资料库，请核对账号、地址和服务器文件后重试。');
           }
+          if (disposed) return;
+          host.notifyOnStartup?.(!completed, () => { if (!disposed) open(); });
           if (!head || !completed) {
             showFirstRun(head);
             return;
