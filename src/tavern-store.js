@@ -13,23 +13,55 @@ function file(kind, hash) {
 }
 const conflict = () => Error('酒馆资料或编辑设备已变化。请下载本页备份后重新打开，勿同时编辑。');
 const privateField = /^(?:.*api[-_]?key|authorization|proxy[-_]?password|cookie|set-cookie|password|token|access[-_]?token|refresh[-_]?token|secret|headers|custom_headers)$/i;
-const privateText = /https?:\/\/[^\s/]+:[^\s/]+@|[?&](?:key|api[-_]?key|token|access_token|auth|signature|x-amz-signature)=\S|\bbearer\s+[a-z0-9._~-]{8,}|(?:authorization|cookie)\s*:\s*\S|\bsk-[a-z0-9_-]{18,}/i;
-function checkPrivacy(value, secret) {
-  const blocked = () => { throw Error('疑似包含密钥、认证信息或带令牌的链接。请检查连接、图片链接及作品快照，未上传本次资料。'); };
+const privateText = /https?:\/\/[^\s/]+:[^\s/]+@|[?&](?:api[-_]?key|token|access_token|auth|signature|x-amz-signature)=\S|\bbearer\s+[a-z0-9._~-]{8,}|(?:authorization|cookie)\s*:\s*\S|\bsk-[a-z0-9_-]{18,}/i;
+const genericKey = /[?&]key=(?=\S)/i;
+
+// Only the plain content field of an archived preset prompt can be reviewed.
+// Array positions must be actual numeric indices. Never send text to the UI.
+function promptPosition(path) {
+  const [stories, story, snapshot, preset, prompts, index, content] = path;
+  if (path.length !== 7 || stories !== 'stories' || snapshot !== 'snapshot' ||
+      preset !== 'preset' || prompts !== 'prompts' || content !== 'content' ||
+      !Number.isInteger(story) || !Number.isInteger(index)) return null;
+  return { story: story + 1, index: index + 1 };
+}
+function checkPrivacy(value, secret, groups, path = []) {
+  const blocked = (line = '') => {
+    const pos = promptPosition(path);
+    const location = pos ? '番外第 ' + pos.story + ' 项 · 预设提示词第 ' + pos.index + ' 项' + line :
+      path[0] === 'stories' ? '番外第 ' + (path[1] + 1) + ' 项' : path[0] === 'settings' ? '设置' : '资料';
+    throw Error(location + '疑似包含密钥、认证信息或带令牌的链接，已停止上传。');
+  };
   if (typeof value === 'string') {
-    if (privateText.test(value) || (secret && value.includes(secret))) blocked();
+    // Scan the entire string for strong signals even after a generic query match.
+    const index = secret ? value.indexOf(secret) : -1;
+    const hard = index >= 0 ? index : value.search(privateText);
+    if (hard >= 0) blocked('第 ' + value.slice(0, hard).split('\n').length + ' 行');
+    if (!genericKey.test(value)) return;
+    const pos = promptPosition(path);
+    if (!pos || !groups) blocked();
+    const hash = digest(value);
+    if (!groups.has(hash)) {
+      const lines = [];
+      value.split('\n').forEach((line, i) => { if (genericKey.test(line)) lines.push(i + 1); });
+      groups.set(hash, { stories: new Set(), positions: new Set(), lines });
+    }
+    groups.get(hash).stories.add(pos.story);
+    groups.get(hash).positions.add(pos.index);
+  } else if (Array.isArray(value)) {
+    value.forEach((item, i) => checkPrivacy(item, secret, groups, [...path, i]));
   } else if (value && typeof value === 'object') {
     for (const [key, item] of Object.entries(value)) {
       if (privateField.test(key) && item && (typeof item !== 'object' || Object.keys(item).length)) blocked();
-      checkPrivacy(key, secret);
-      checkPrivacy(item, secret);
+      checkPrivacy(key, secret, null, path);
+      checkPrivacy(item, secret, groups, [...path, key]);
     }
   }
 }
 
 // Keep pending sticker edits, unlike the old cloud sync. Device preferences
 // are represented by defaults so the document is still a valid full backup.
-export function tavernState(source, secret = '', migration = false) {
+export function tavernState(source, secret = '', migration = false, groups = null) {
   const clean = normalizeState(source);
   const defaults = emptyState().settings;
   for (const key of LOCAL_SETTINGS) {
@@ -48,16 +80,18 @@ export function tavernState(source, secret = '', migration = false) {
     raw.errors = [];
     if (!canonicalEqual(raw, clean)) throw Error('旧资料转换后有字段变化，已停止迁移。请保留原库和备份。');
   }
-  checkPrivacy(clean, secret);
+  checkPrivacy(clean, secret, groups);
   return clean;
 }
 
 export class TavernStore {
-  constructor(remote, { account, key, progress = () => {} }) {
+  constructor(remote, { account, key, confirmPrompts, progress = () => {} }) {
     this.remote = remote;
     this.account = account;
     this.key = key;
     this.progress = progress;
+    this.confirmPrompts = confirmPrompts;
+    this.confirmedPrompts = new Set();
     this.tavern = true;
     this.writer = id();
     this.health = { kind: 'reader', writable: false };
@@ -96,16 +130,18 @@ export class TavernStore {
     const record = await this.read(file('version', hash));
     if (digest(record) !== hash) throw Error('酒馆版本清单校验失败。');
     const data = await unpackBundle(record.bundle, 'tavern-test', h => this.read(file('part', h)));
-    if (!canonicalEqual(data, tavernState(data))) throw Error('酒馆资料字段校验失败。');
-    return { record, data };
+    const groups = new Map();
+    if (!canonicalEqual(data, tavernState(data, '', false, groups))) throw Error('酒馆资料字段校验失败。');
+    return { record, data, prompts: new Set(groups.keys()) };
   }
   async open() {
     const head = await this.index();
     if (!head) throw Error('还没有酒馆测试库。请先打开浏览器资料，在设置里迁移。');
-    const { record, data } = await this.revision(head.current);
+    const { record, data, prompts } = await this.revision(head.current);
     if (record.parent !== head.previous || record.revision !== head.revision || !canonicalEqual(await this.index(), head)) throw conflict();
     this.head = head;
     this.bundle = record.bundle;
+    this.confirmedPrompts = prompts;
     return data;
   }
   async load() {
@@ -132,9 +168,27 @@ export class TavernStore {
     await this.publish({ ...this.head, writer: this.writer });
     this.health = { kind: 'healthy', writable: true };
   }
-  async migrate(source, checkSource) {
+  async prepare(source, migration = false) {
+    const groups = new Map(), secret = this.key();
+    const clean = tavernState(source, secret, migration, groups);
+    const pending = [];
+    for (const [hash, group] of groups) {
+      if (!this.confirmedPrompts.has(hash)) pending.push({
+        stories: [...group.stories], positions: [...group.positions], lines: group.lines,
+      });
+    }
+    if (pending.length) {
+      if (await this.confirmPrompts?.(pending) !== true) {
+        throw Object.assign(Error('未同意上传预设参数，本次资料未上传。'), { code: 'PROMPT_NOT_CONFIRMED' });
+      }
+      if (secret !== this.key()) throw Error('本机密钥已变化，请重新检查。');
+    }
+    return clean;
+  }
+  async migrate(source, checkSource, beforeUpload) {
     if (this.head || await this.index()) throw Error('已有酒馆测试库，已阻止重复迁移。请打开现有副本核对。');
-    const clean = tavernState(source, this.key(), true);
+    const clean = await this.prepare(source, true);
+    await beforeUpload?.();
     await this.commit(clean, checkSource);
     if (!canonicalEqual(await this.open(), clean)) throw Error('重新打开后的资料不一致，已停止切换。');
   }
@@ -162,9 +216,11 @@ export class TavernStore {
       validatePart(await this.read(name), partHash);
     }
     this.progress('正在回读并校验全部资料…');
-    if (!canonicalEqual((await this.revision(hash)).data, data)) throw Error('酒馆回读结果不同，未发布。');
+    const verified = await this.revision(hash);
+    if (!canonicalEqual(verified.data, data)) throw Error('酒馆回读结果不同，未发布。');
     await this.publish({ version: 1, revision, previous, current: hash, writer: this.writer }, checkSource);
     this.bundle = manifest;
+    this.confirmedPrompts = verified.prompts;
   }
   checkpoint() { this.sequence++; }
   save(state) {
@@ -172,7 +228,7 @@ export class TavernStore {
     const snapshot = clone(state), sequence = this.sequence;
     const result = this.queue.then(async () => {
       if (this.head.writer !== this.writer) throw conflict();
-      await this.commit(tavernState(snapshot, this.key()));
+      await this.commit(await this.prepare(snapshot));
       this.persistedSequence = sequence;
     });
     this.pending = (this.pending || 0) + 1;

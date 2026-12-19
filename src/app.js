@@ -23,7 +23,7 @@ import { generateTitle } from './story-title.js';
 import { parsePhoneReport, serializePhone, safeStickerUrl, editablePhoneText, savePhoneEdit, phoneSourceBlock, captureStickerSnapshot } from './phone-format.js';
 import { PROSE_PREVIEW_TITLE, PROSE_PREVIEW_CONTENT } from './theme-preview.js';
 import { VERSION, modeLabel, clone, id, newStory, singleChapterStory, appendChapter, invalidateSummaries, filterStories, normalizeState } from './model.js';
-import { TavernStore, tavernState } from './tavern-store.js';
+import { TavernStore } from './tavern-store.js';
 import { LibraryStore } from './storage.js';
 import { LibraryLocation } from './library-location.js';
 import { BUILTIN_THEMES, validateTheme, resolveTheme, captureReadingTheme, resolveChapterTheme, removeImportedTheme } from './themes.js';
@@ -1494,9 +1494,36 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
       el('div',{class:'actions'},button('上传到云端',()=>sync?.run('upload'),{disabled:!sync}),button('从云端下载',()=>sync?.run('download'),{disabled:!sync}),button('查看保留副本',syncCopies),button('下载同步前备份',recovery)),
       el('p',{class:'muted','data-sync-status':true,role:'status',hidden:!syncStatusText()},syncStatusText()));
   }
+  let privacyDialog = null;
+  function confirmPrompts(groups) {
+    if (disposed || privacyDialog) return false;
+    return new Promise(resolve => {
+      const details = groups.map(({ stories, positions, lines }, i) =>
+        el('div', { class: 'prompt-review-group' },
+          el('strong', {}, '第 ' + (i + 1) + ' 组 · ' + stories.length + ' 篇番外'),
+          el('p', {}, '提示词第 ' + positions.join('、') + ' 项 · 第 ' + lines.join('、') + ' 行'),
+          el('details', {}, el('summary', {}, '查看番外编号'), el('p', {}, stories.join('、')))));
+      const consent = el('input', { type: 'checkbox' });
+      const proceed = button('确认并继续', () => {
+        if (consent.checked) pop.close('approved');
+      }, { class: 'primary', disabled: true });
+      consent.addEventListener('change', () => { proceed.disabled = !consent.checked; });
+      const pop = popup('核对预设中的 key 参数', el('div', { class: 'prompt-review' },
+        el('p', {}, '以下提示词含 ?key= 或 &key=，可能是普通参数，也可能是访问凭据。相同提示词已合并。'),
+        details,
+        el('p', {}, '继续会将提示词和参数值原样存入酒馆。能读取服务器文件的人也能看到。用途不明时请取消并核对预设。'),
+        el('label', { class: 'check-row' }, consent, '我已核对，允许上传以上提示词及参数值')),
+      [button('取消', () => pop.close()), proceed]);
+      privacyDialog = pop;
+      pop.addEventListener('close', () => {
+        privacyDialog = null;
+        resolve(!disposed && pop.returnValue === 'approved');
+      }, { once: true });
+    });
+  }
   async function trialStore(progress) {
     const { remote, account } = await host.tavernFiles();
-    return new TavernStore(remote, { account, key: () => host.getKey(), progress });
+    return new TavernStore(remote, { account, key: () => host.getKey(), progress, confirmPrompts });
   }
   function librarySummary(data) {
     const chapters = data.stories.reduce((sum, story) => sum + story.chapters.length, 0);
@@ -1572,24 +1599,27 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
           };
           await checkSource();
           const snapshot = clone(state);
-          tavernState(snapshot, host.getKey(), true);
-          const backup = libraryBackup(snapshot, source.health);
-          download(backup, '瞬息-迁移前-' + Date.now() + '.zip', 'application/zip');
           info.textContent = '正在检查酒馆测试库…';
           const next = await trialStore(text => { info.textContent = text; });
-          await next.migrate(snapshot, checkSource);
+          await next.migrate(snapshot, checkSource, async () => {
+            await checkSource();
+            const backup = libraryBackup(snapshot, source.health);
+            download(backup, '瞬息-迁移前-' + Date.now() + '.zip', 'application/zip');
+          });
           info.textContent = '已回读核对 · ' + librarySummary(snapshot) + '。仍在浏览器模式，请打开酒馆测试库验收。';
           start.hidden = true;
           consent.disabled = true;
         });
       } catch (error) {
-        info.textContent = '未切换资料库。' + errorRecord(error, '迁移', host.getKey()).message + ' 可先尝试打开酒馆测试库核对。';
+        info.textContent = error.code === 'PROMPT_NOT_CONFIRMED'
+          ? '已取消迁移。未上传本次资料，仍使用浏览器资料。'
+          : '未切换资料库。' + errorRecord(error, '迁移', host.getKey()).message;
       } finally { pop.inert = false; }
     }), { class: 'primary', disabled: true });
     consent.addEventListener('change', () => { start.disabled = !consent.checked; });
     const pop = popup('迁移到酒馆', el('div', {},
       info,
-      el('p', {}, '只复制当前浏览器资料，包括设定、草稿、图片和作品快照。保留原库，下载迁移前 ZIP。旧云同步、密钥、设备偏好与诊断不迁入。'),
+      el('p', {}, '只复制当前浏览器资料，包括设定、草稿、图片和作品快照。保留原库，下载迁移前 ZIP。旧云同步、独立 API 密钥、设备偏好与诊断不迁入。'),
       el('p', {}, preview ? '这是模拟迁移，刷新后测试副本消失。' : '角色、预设、世界书和引用的聊天可能随快照上传。能读取服务器文件的人也能查看。历史文件暂不清理。'),
       el('label', { class: 'check-row' }, consent, '我信任当前酒馆，已备份并关闭其他编辑页面')),
     [button('关闭', () => pop.close()), start]);
@@ -1923,5 +1953,5 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
   host.onCharacterChange?.(() => { if (ready) refreshCatalog(false); });
   if (preview) open();
   const initialLoad = initialize();
-  return { open, ready: initialLoad, retry: initialize, async dispose() { disposed = true; autoSync?.dispose(); finishedSound.dispose(); wandEntry?.dispose(); fullscreen.dispose(); sync?.dispose(); stop(); launcherObserver.disconnect(); filterObserver.disconnect(); filterLayouts.clear(); clearTimeout(saveTimer); clearTimeout(noticeTimer); if (imageCommit) await imageCommit.catch(() => {}); if (ready&&store.health.writable&&inputDirty&&!restoringBackup) await store.save(state).catch(() => {}); await store?.close(); host.dispose(); window.removeEventListener('message', onReaderMessage); window.removeEventListener('resize', placeLauncher); window.removeEventListener('beforeunload', beforeUnload); window.removeEventListener('pagehide', flushInputs); document.removeEventListener('visibilitychange', onVisibilityChange); window.removeEventListener('online',onOnline);window.removeEventListener('offline',onOffline);nativePanel?.dispose(); launcher.remove(); removeLauncherStyle(); root.remove(); } };
+  return { open, ready: initialLoad, retry: initialize, async dispose() { disposed = true; privacyDialog?.close(); autoSync?.dispose(); finishedSound.dispose(); wandEntry?.dispose(); fullscreen.dispose(); sync?.dispose(); stop(); launcherObserver.disconnect(); filterObserver.disconnect(); filterLayouts.clear(); clearTimeout(saveTimer); clearTimeout(noticeTimer); if (imageCommit) await imageCommit.catch(() => {}); if (ready&&store.health.writable&&inputDirty&&!restoringBackup) await store.save(state).catch(() => {}); await store?.close(); host.dispose(); window.removeEventListener('message', onReaderMessage); window.removeEventListener('resize', placeLauncher); window.removeEventListener('beforeunload', beforeUnload); window.removeEventListener('pagehide', flushInputs); document.removeEventListener('visibilitychange', onVisibilityChange); window.removeEventListener('online',onOnline);window.removeEventListener('offline',onOffline);nativePanel?.dispose(); launcher.remove(); removeLauncherStyle(); root.remove(); } };
 }
