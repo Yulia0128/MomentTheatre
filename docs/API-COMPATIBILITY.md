@@ -1,5 +1,11 @@
 # 酒馆原生接口与兼容范围
 
+## 1.3.0-test.10 · TauriTavern 本机资料库
+
+依据 [TT v2.5.1 宿主约定](https://github.com/Darkatse/TauriTavern/blob/v2.5.1/docs/FrontendHostContract.md) 和 `src/init.js`，同时检查 `__TAURI_RUNNING__` 与 `__TAURITAVERN__`。[设置服务](https://github.com/Darkatse/TauriTavern/blob/v2.5.1/src-tauri/crates/tt-application/src/services/settings_service.rs#L582) 关闭账户功能，[用户路由](https://github.com/Darkatse/TauriTavern/blob/v2.5.1/src/tauri/main/routes/user-routes.js) 缺少 GET /api/users/me。仅当 `src/scripts/user.js` 的 accountsEnabled 为 false 且 getCurrentUserHandle() 返回 default-user 时，TT 可在本机核对身份与原 accountStorage 资料库标识。其他环境保留远端校验，接口报错不降级。
+
+沿用 [文件接口](https://github.com/Darkatse/TauriTavern/blob/v2.5.1/src/tauri/main/routes/resource-routes.js)、分块读回校验与旧库标识。真机需核验迁移、重启读取和再次保存。TT 自带设备同步范围未验证。
+
 ## 1.3.0-test.1 酒馆测试库
 
 以本机 SillyTavern 1.18.0 源码为依据。public/scripts/user.js 的 currentUser、accountsEnabled 和 getCurrentUserHandle 与 src/endpoints/users-private.js 的 GET /api/users/me 核对当前账号。单用户模式的默认身份见 src/users.js 和 src/constants.js。公共扩展上下文的 accountStorage、getRequestHeaders 见 public/scripts/st-context.js。src/endpoints/files.js 定义 POST /api/files/upload 与 POST /api/files/verify，src/users.js 与 src/constants.js 定义账号文件读取路径 /user/files/。仅访问 momenttheatre-store-test1- 前缀的入口、版本与分块。浏览器模式沿用旧接口。

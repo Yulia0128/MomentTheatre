@@ -112,11 +112,20 @@ export class TavernHost {
     const handle = () => user.accountsEnabled ? user.currentUser?.handle : user.getCurrentUserHandle?.();
     const expected = handle();
     const remote = this.libraryRemote();
+    const sameScope = () => this.scope === 'tavern:' + this.getContext().accountStorage.getItem('shunxi.library.scope.v1');
+    // TT v2.5.1 has a local default user and no /api/users/me. Never infer TT from a failed request.
+    const localTT = () => globalThis.window?.__TAURI_RUNNING__ === true && globalThis.window.__TAURITAVERN__ &&
+      user.accountsEnabled === false && handle() === 'default-user';
+    if (localTT()) {
+      const account = async () => {
+        if (!localTT() || !sameScope()) throw Error('TT 本机资料库已变化，请重新打开瞬息。');
+      };
+      return { remote, account };
+    }
     const account = async () => {
       const response = await remote.request('/api/users/me');
       if (!expected || handle() !== expected || !response.ok || response.redirected ||
-          (await remote.readJSON(response)).handle !== expected ||
-          this.scope !== 'tavern:' + this.getContext().accountStorage.getItem('shunxi.library.scope.v1')) {
+          (await remote.readJSON(response)).handle !== expected || !sameScope()) {
         throw Error('无法确认当前酒馆账号，请重新登录并刷新。');
       }
     };
