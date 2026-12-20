@@ -82,8 +82,16 @@ export class TavernStore {
     await this.assertCurrent();
     return (await this.revision(this.head.current)).data;
   }
-  async assertCurrent() {
-    if (!canonicalEqual(await this.index(), this.head)) throw conflict();
+  async assertCurrent({ allowPendingSave = false } = {}) {
+    const before = this.head;
+    if (canonicalEqual(await this.index(), this.head)) return;
+    // A generator may read HEAD between our own upload and its confirmation.
+    // Only an external caller can wait here, never a save inside this.queue.
+    if (allowPendingSave && (this.pending || before !== this.head)) {
+      await this.queue;
+      return this.assertCurrent();
+    }
+    throw conflict();
   }
   async publish(next, beforeWrite) {
     if (beforeWrite) {
@@ -159,13 +167,18 @@ export class TavernStore {
     if (!canonicalEqual(published, this.head) || !canonicalEqual(data, clean)) throw conflict();
     return { data, merged: !!existing };
   }
-  async verifyReused(hashes) {
+  async existingParts(hashes) {
+    const existing = new Set();
     for (let i = 0; i < hashes.length; i += 100) {
       const urls = hashes.slice(i, i + 100).map(hash => 'user/files/' + file('part', hash));
       const response = await this.remote.request('/api/files/verify', { urls });
       const verified = response.ok && !response.redirected && await this.remote.readJSON(response, 32000);
-      if (!urls.every(url => verified?.[url] === true)) throw Error('酒馆已有分块无法确认，未发布。请检查服务器文件。');
+      for (const [j, url] of urls.entries()) {
+        if (typeof verified?.[url] !== 'boolean') throw Error('酒馆已有分块无法确认，未发布。请检查服务器文件。');
+        if (verified[url]) existing.add(hashes[i+j]);
+      }
     }
+    return existing;
   }
   async commit(data, checkSource, prepared = null) {
     await this.assertCurrent();
@@ -177,27 +190,32 @@ export class TavernStore {
     const hash = digest(record);
     const known = new Set(this.bundle ? validateBundle(this.bundle, 'tavern-test') : []);
     const hashes = validateBundle(manifest, 'tavern-test');
+    // Probe new and reused filenames in the same batch. Never replace an
+    // existing immutable part without validating its contents.
+    const existing = await this.existingParts(hashes);
     if (prepared) {
       // Reuse only immutable blocks verified in this session's exact base version.
       const reused = hashes.filter(key => known.has(key));
       if (hashes.some(key => !known.has(key) && !blocks.has(key))) throw Error('新资料分块不完整，未发布。');
-      await this.verifyReused(reused);
+      if (reused.some(key => !existing.has(key))) throw Error('酒馆已有分块缺失，未发布。请检查服务器文件。');
       this.lastSave = { total: hashes.length, reused: reused.length, changed: blocks.size };
     }
     // The immutable manifest doubles as the candidate list. No deletion in trial.
     await this.guard();
     await this.remote.write(file('version', hash), record);
-    let done = 0;
-    for (const [partHash, part] of blocks) {
-      this.progress('正在核对分块 ' + (++done) + ' / ' + blocks.size);
-      if (known.has(partHash)) continue;
-      const name = file('part', partHash);
-      const found = await this.read(name, true);
-      if (!found) {
-        await this.guard();
-        await this.remote.write(name, part);
-      }
-      validatePart(found || await this.read(name), partHash);
+    const changes = [...blocks].filter(([key]) => !known.has(key));
+    for (let i = 0; i < changes.length; i += 4) {
+      const batch = changes.slice(i, i + 4);
+      this.progress('正在核对分块 ' + (i + batch.length) + ' / ' + changes.length);
+      if (batch.some(([key]) => !existing.has(key))) await this.guard();
+      // Drain in-flight requests before a failed commit can be retried.
+      const results = await Promise.allSettled(batch.map(async ([key, part]) => {
+        const name = file('part', key);
+        if (!existing.has(key)) await this.remote.write(name, part);
+        validatePart(await this.read(name), key);
+      }));
+      const failed = results.find(result => result.status === 'rejected');
+      if (failed) throw failed.reason;
     }
     this.progress('正在回读并校验全部资料…');
     let prompts;
@@ -219,6 +237,7 @@ export class TavernStore {
   save(state) {
     if (!this.health.writable) return Promise.reject(conflict());
     const snapshot = clone(state), sequence = this.sequence;
+    this.capturedSequence = sequence;
     const result = this.queue.then(async () => {
       if (!this.head) throw conflict();
       const started = performance.now(), secret = this.key();

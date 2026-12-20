@@ -75,10 +75,10 @@ export function tavernState(source, secret = '', migration = false, groups = nul
   return clean;
 }
 
-export function prepareTavernSave({ state, secret, known, layout }) {
+export function prepareTavernSave({ state, secret, known, layout }, session) {
   const groups = new Map();
   const data = tavernState(state, secret, false, groups);
-  const packed = packBundle(data, 'tavern-test', layout);
+  const packed = packBundle(data, 'tavern-test', layout, session);
   for (const hash of known) packed.blocks.delete(hash);
   return { ...packed, groups };
 }

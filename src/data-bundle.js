@@ -8,37 +8,105 @@ export const partName = hash => `momenttheatre-part-${hash}.json`;
 const fail = () => { throw new Error('备份或同步分块缺失、过大或校验失败，原资料未覆盖。'); };
 const bytes = text => new TextEncoder().encode(text).length;
 
-// Bounded requests, reusable content-addressed blocks, and one copy per avatar.
-// The hydrated document retains the legacy application schema/checksum semantics.
-export function packBundle(value, kind, previousLayout = null) {
-  const { data, assets } = packAvatars(value), blocks = new Map(); let total = 0;
-  // Keep unchanged story chunks aligned when a tag or setting before them grows.
-  // The hint only affects boundaries. Every byte is still hashed independently.
-  let layout = null;
-  const split = (text, document = false) => {
-    const offset = document ? text.indexOf(',"stories":') : -1;
-    let first = PART_CHARS;
-    if (offset >= 0 && previousLayout && text.length > PART_CHARS) {
-      const shift = previousLayout.first + offset - previousLayout.offset;
-      first = ((shift - 1) % PART_CHARS + PART_CHARS) % PART_CHARS + 1;
-      if (first === 1 && /[\uD800-\uDBFF]/.test(text[0])) first = PART_CHARS;
+// Still a v2 JSON document. Anchor cuts to story IDs, never array indices.
+// The layout is an in-memory hint only, rebuilt even for test.7 documents.
+function storyDocument(data) {
+  const pieces = [], starts = new Map(), preferred = new Set();
+  let size = 0, group = 0;
+  const add = (key, text, separate) => {
+    if (separate || size - group >= 65536) { preferred.add(size); group = size; }
+    starts.set(key, size); pieces.push(text); size += text.length;
+  };
+  const fields = Object.keys(data);
+  for (const [i, field] of fields.entries()) {
+    const prefix = (i ? ',' : '{') + JSON.stringify(field) + ':';
+    if (field === 'stories') {
+      add(field, prefix + '[', false);
+      data.stories.forEach((story, n) => {
+        const value = JSON.stringify(story) + (n + 1 === data.stories.length ? '' : ',');
+        add('story/' + story.id, value, n === 0 || value.length >= 32768);
+      });
+      add('endStories', ']', true);
+    } else add(field, prefix + JSON.stringify(data[field]), false);
+  }
+  pieces.push('}');
+  const text = pieces.join('');
+  const positions = [...starts];
+  const limits = new Map(positions.map(([key], i) => [key, positions[i+1]?.[1] ?? text.length]));
+  function layout(lengths) {
+    let n = 0, offset = 0;
+    return lengths.map(length => {
+      while (positions[n + 1]?.[1] <= offset) n++;
+      const [key, start] = positions[n];
+      const entry = [key, offset - start, length];
+      offset += length;
+      return entry;
+    });
+  }
+  // Keep the old cuts in unaffected regions, including legacy cuts inside
+  // stories. Only regions that shifted need new story-aligned boundaries.
+  function cuts(previous) {
+    const anchors = new Map([[0, 0], [text.length, 0]]);
+    for (const [key, within, length] of previous || []) {
+      const pos = starts.get(key) + within;
+      if (pos >= 0 && pos < limits.get(key) && !/[\uDC00-\uDFFF]/.test(text[pos])) anchors.set(pos, length);
     }
+    const ends = [...anchors.keys()].sort((a, b) => a - b);
+    const firstStory = starts.get('story/' + data.stories[0]?.id);
+    let n = 0, lastCut = 0;
+    for (const pos of preferred) {
+      while (ends[n + 1] <= pos) n++;
+      const length = ends[n + 1] - ends[n];
+      if (length === anchors.get(ends[n])) continue;
+      // When a legacy block straddles several stories, avoid turning one
+      // small edit into dozens of uploads. Separate the mutable edges first.
+      const overflow = ends[n + 1] - Math.max(lastCut, ends[n]) > PART_CHARS;
+      if (!previous || pos === starts.get('endStories') || pos === firstStory || overflow) {
+        anchors.set(pos, 0);
+        lastCut = pos;
+      }
+    }
+    return [...anchors.keys()].sort((a, b) => a - b).slice(1);
+  }
+  return { text, layout, cuts };
+}
+
+// Cache only exact document strings in the current computation session.
+// A new map replaces the previous one each save. Never trust an ID, length
+// or timestamp as evidence that a chunk has not changed.
+const recentParts = new WeakMap();
+export function packBundle(value, kind, previousLayout = null, session = null) {
+  const { data, assets } = packAvatars(value), blocks = new Map(); let total = 0;
+  const story = kind === 'tavern-test' ? storyDocument(data) : null;
+  const cache = session && story?.text.length <= 8 * 1024 * 1024 ? new Map() : null;
+  const previous = cache && recentParts.get(session);
+  if (session) recentParts.delete(session);
+  const split = (text, cuts = [text.length], memo = null) => {
     total += bytes(text); if (total > BUNDLE_LIMIT) throw new Error('本次资料超过 512 MB，请先按分类分批导出并整理资料。');
     const parts = [];
+    let at = 0;
     for (let start = 0; start < text.length;) {
-      let end = Math.min(start + (start ? PART_CHARS : first), text.length);
+      if (start === cuts[at]) at++;
+      let end = Math.min(start + PART_CHARS, cuts[at]);
       if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
-      if (!start && offset >= 0) layout = { offset, first: end };
-      const content = text.slice(start, end), hash = sha256(content);
+      const content = text.slice(start, end);
+      const hash = (memo && previous?.get(content)) || sha256(content);
+      memo?.set(content, hash);
       parts.push(hash); blocks.set(hash, { format: 'momenttheatre-part', version: 1, content }); start = end;
     }
     return parts;
   };
-  const document = split(JSON.stringify(data), true);
   const images = Object.fromEntries([...assets].map(([hash, url]) => [hash, split(url)]));
+  const budget = 10000 - Object.values(images).reduce((count, parts) => count + parts.length, 0);
+  const cuts = story?.cuts(previousLayout);
+  // Near the format's part limit, keep the original dense representation.
+  const dense = story && cuts.length + Math.ceil(story.text.length / (PART_CHARS - 1)) > budget;
+  const document = story ? split(story.text, dense ? undefined : cuts, cache) : split(JSON.stringify(data));
+  const layout = story?.layout(document.map(hash => blocks.get(hash).content.length));
   const manifest = { format: 'momenttheatre-bundle', version: 2, kind, document, images, bytes: total };
   manifest.checksum = sha256(canonical(manifest));
   validateBundle(manifest, kind);
+  if (cache) recentParts.set(session, cache);
   return { manifest, blocks, layout };
 }
 export function validateBundle(manifest, kind) {
@@ -62,9 +130,12 @@ export function validatePart(part, hash) {
 export async function unpackBundle(manifest, kind, readPart, onLayout) {
   const hashes = validateBundle(manifest, kind), blocks = new Map(); let actual = 0;
   let loaded = 0;
-  for (const hash of hashes) {
-    const part = validatePart(await readPart(hash), hash); loaded += bytes(part);
-    if (loaded > manifest.bytes) fail(); blocks.set(hash, part);
+  const batch = kind === 'tavern-test' ? 4 : 1;
+  for (let i = 0; i < hashes.length; i += batch) {
+    await Promise.all(hashes.slice(i, i + batch).map(async hash => {
+      const part = validatePart(await readPart(hash), hash);
+      loaded += bytes(part); if (loaded > manifest.bytes) fail(); blocks.set(hash, part);
+    }));
   }
   const join = list => {
     const parts = list.map(hash => {
@@ -76,9 +147,9 @@ export async function unpackBundle(manifest, kind, readPart, onLayout) {
   let data;
   const document = join(manifest.document);
   try { data = JSON.parse(document); } catch { fail(); }
-  if (onLayout) {
-    const offset = document.indexOf(',"stories":');
-    onLayout(offset < 0 ? null : { offset, first: blocks.get(manifest.document[0]).length });
+  if (onLayout && kind === 'tavern-test') {
+    const story = storyDocument(data);
+    onLayout(document === story.text ? story.layout(manifest.document.map(hash => blocks.get(hash).length)) : null);
   }
   const refs = avatarReferences(data), assets = new Map();
   if (refs.size !== Object.keys(manifest.images).length) fail();
