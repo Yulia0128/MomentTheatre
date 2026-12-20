@@ -7,7 +7,7 @@ import { captureReadingTheme, resolveTheme, resolveLegacyTheme, validateTheme, v
 
 import { createId } from './id.js';
 
-export const VERSION = '1.2.10';
+export const VERSION = '1.3.0';
 export const normalizeMode = mode => ['prose', 'phone', 'html'].includes(mode) ? mode : 'prose';
 export const modeLabel = mode => ({ prose: '正文', phone: '小手机', html: 'HTML' }[mode] || '正文');
 export const SCHEMA = 1;
@@ -76,7 +76,10 @@ export function normalizeState(raw) {
   if (Object.hasOwn(s, 'autoSync')) state.settings.autoSync = s.autoSync === true;
   // Keep absent legacy fields absent so old save/sync checksums remain valid.
   // UI and generation use enabled / two attempts when these fields are absent.
-  if (Object.hasOwn(s, 'autoTopUp')) state.settings.autoTopUp = s.autoTopUp !== false;
+  // Keep older libraries byte-compatible until a switch is explicitly set.
+  for (const key of ['autoTopUp', 'autoInjectMemory', 'generationSound']) {
+    if (Object.hasOwn(s, key)) state.settings[key] = s[key] !== false;
+  }
   if (Object.hasOwn(s, 'maxAutoTopUps')) state.settings.maxAutoTopUps = Math.floor(clamp(s.maxAutoTopUps, 1, 50, 2));
   for (const key of ['storyTagCatalog','scriptTagCatalog']) if (Object.hasOwn(s,key)) state.settings[key] = strings(s[key],10000);
   for (const key of ['proseFontSize', 'phoneFontSize']) if (validReadingSize(s[key])) state.settings[key] = s[key];
@@ -159,7 +162,10 @@ export function normalizeState(raw) {
       messageCount: Number(c.messageCount) || 0, targetMessages: Number(c.targetMessages) || 0, createdAt: Number(c.createdAt) || Date.now() }));
     assert(new Set(chapters.map(c => c.id)).size === chapters.length, '章节标识重复。');
     assert(s.mode === 'html' ? chapters.length <= 1 && chapters.every(c => c.mode === 'html') : chapters.every(c => c.mode !== 'html'), 'HTML 作品需独立保存，不支持续写或混合章节。');
-    return { id: key, title: text(s.title, 120) || '未命名番外', prompt: text(s.prompt), mode: normalizeMode(s.mode),
+    // The fork point records history even if chapters are subsequently deleted.
+    if (s.branch) assert(s.mode !== 'html' && Number.isInteger(s.branch.through) && s.branch.through >= 0 && s.branch.through <= 2000, '剧情分支起点无效。');
+    return { id: key, ...(s.branch ? { branch: { group: safeId(s.branch.group), through: s.branch.through } } : {}),
+      title: text(s.title, 120) || '未命名番外', prompt: text(s.prompt), mode: normalizeMode(s.mode),
       themeId: text(s.themeId, 100), snapshot: s.snapshot && typeof s.snapshot === 'object' ? clone(s.snapshot) : null,
       chapters, categoryIds: strings(s.categoryIds).filter(c => categoryIds.has(c)), tags: strings(s.tags, 100), saved: s.saved === true, syncConflict: s.syncConflict === true,
       continuationDraft: s.mode === 'html' ? '' : text(s.continuationDraft), continuationMode: s.mode === 'html' ? '' : (s.continuationMode || chapters.at(-1)?.mode || s.mode) === 'phone' ? 'phone' : 'prose',

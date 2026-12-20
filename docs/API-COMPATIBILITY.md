@@ -1,5 +1,17 @@
 # 酒馆原生接口与兼容范围
 
+## 1.3.0 · TauriTavern 本机资料库
+
+依据 [TT v2.5.1 宿主约定](https://github.com/Darkatse/TauriTavern/blob/v2.5.1/docs/FrontendHostContract.md) 和 `src/init.js`，同时检查 `__TAURI_RUNNING__` 与 `__TAURITAVERN__`。[设置服务](https://github.com/Darkatse/TauriTavern/blob/v2.5.1/src-tauri/crates/tt-application/src/services/settings_service.rs#L582) 关闭账户功能，[用户路由](https://github.com/Darkatse/TauriTavern/blob/v2.5.1/src/tauri/main/routes/user-routes.js) 缺少 GET /api/users/me。仅当 `src/scripts/user.js` 的 accountsEnabled 为 false 且 getCurrentUserHandle() 返回 default-user 时，TT 可在本机核对身份与原 accountStorage 资料库标识。其他环境保留远端校验，接口报错不降级。
+
+沿用 [文件接口](https://github.com/Darkatse/TauriTavern/blob/v2.5.1/src/tauri/main/routes/resource-routes.js)、分块读回校验与旧库标识。测试期间收到 TT 实机迁移成功反馈。TT 自带设备同步范围未验证。
+
+## 1.3.0 酒馆资料库
+
+以本机 SillyTavern 1.18.0 源码为依据。public/scripts/user.js 的 currentUser、accountsEnabled 和 getCurrentUserHandle 与 src/endpoints/users-private.js 的 GET /api/users/me 核对当前账号。单用户模式的默认身份见 src/users.js 和 src/constants.js。公共扩展上下文的 accountStorage、getRequestHeaders 见 public/scripts/st-context.js。src/endpoints/files.js 定义 POST /api/files/upload 与 POST /api/files/verify，src/users.js 与 src/constants.js 定义账号文件读取路径 /user/files/。仅访问 momenttheatre-store-test1- 前缀的入口、版本与分块。沿用测试版的文件名前缀，避免已迁入的资料被识别成空库。
+
+已核对源码并在隔离的 Chrome 中模拟宿主。不同部署和低版本仍需分别验证。账号和版本检查无法保证多端同时写入安全，请逐台编辑。酒馆历史文件暂不清理。
+
 核对基线：SillyTavern 官方仓库 **1.18.0 tag**，2026-09-20 再次读取版本源码核对。使用 `SillyTavern.getContext()`，没有引入 Tavern Helper API。
 
 | 功能 | 原生接口 | 源码 |
@@ -298,6 +310,6 @@ autoSync 是可选的本机设置，缺失即关闭；sharedState 排除，apply
 
 按作者提供的《柏宝书公开读取接口（API v1）》使用同页 `globalThis.STBaiBaiBook`。每次 TavernHost.generate 调用读取 `getSnapshot()`，以其 `point.upToExclusive` 为 `getHistory({ before })` 的排他截止点；将完整快照、历史覆盖信息和 `relativeText` 加入当前模型请求。不另取已包含于 vars 的变量，不重复发送 history.text 或 nodes，不读取内部 memory／chatMetadata，不触发总结生成。
 
-仅支持 apiVersion 1 的同步公开接口；缺少、未就绪、不兼容、无聊天、返回畸形或读取／序列化抛错均静默跳过，发送原有 messages，不注入占位，不缓存旧结果、不重试读取。不依赖柏宝书记忆引擎总开关，不新增瞬息设置。coverage 缺口随参考资料保留；未知好感与态度不转成 0。
+仅支持 apiVersion 1 的同步公开接口；缺少、未就绪、不兼容、无聊天、返回畸形或读取／序列化抛错均静默跳过，发送原有 messages，不注入占位，不缓存旧结果、不重试读取。不依赖柏宝书记忆引擎总开关。自 1.3.0-test.7 起，瞬息的「自动注入记忆插件」默认开启。关闭后，后续请求跳过柏宝书和 Horae 的公开接口。coverage 缺口随参考资料保留；未知好感与态度不转成 0。
 
 主／独立连接、正文／小手机／HTML、续写／补足／失败重试共用此入口，原有聊天上下文条数和消息内容不变。记忆只在发送阶段存在，不写入 story.snapshot、备份或同步；保留一百万字符输入保护。只有原有模型请求，成功加入记忆会增加该次输入 token。真实柏宝书插件和酒馆宿主组合仍需真机验收。

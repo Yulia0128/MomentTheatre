@@ -105,9 +105,38 @@ export class TavernHost {
     if (!Array.isArray(names)) throw new Error('酒馆世界书列表尚未就绪，请稍后刷新资料。');
     return [...names];
   }
+  // SillyTavern 1.18.0 public/scripts/user.js and src/endpoints/users-private.js.
+  async tavernFiles() {
+    const user = await import(new URL('../../../user.js', this.extensionUrl).href);
+    // setUserControls(false) leaves currentUser null on single-user servers.
+    const handle = () => user.accountsEnabled ? user.currentUser?.handle : user.getCurrentUserHandle?.();
+    const expected = handle();
+    const remote = this.libraryRemote();
+    const sameScope = () => this.scope === 'tavern:' + this.getContext().accountStorage.getItem('shunxi.library.scope.v1');
+    // TT v2.5.1 has a local default user and no /api/users/me. Never infer TT from a failed request.
+    const localTT = () => globalThis.window?.__TAURI_RUNNING__ === true && globalThis.window.__TAURITAVERN__ &&
+      user.accountsEnabled === false && handle() === 'default-user';
+    if (localTT()) {
+      const account = async () => {
+        if (!localTT() || !sameScope()) throw Error('TT 本机资料库已变化，请重新打开瞬息。');
+      };
+      return { remote, account };
+    }
+    const account = async () => {
+      const response = await remote.request('/api/users/me');
+      if (!expected || handle() !== expected || !response.ok || response.redirected ||
+          (await remote.readJSON(response)).handle !== expected || !sameScope()) {
+        throw Error('无法确认当前酒馆账号，请重新登录并刷新。');
+      }
+    };
+    return { remote, account };
+  }
   libraryRemote() { return new ServerLibrary(() => this.getContext().getRequestHeaders()); }
-  getKey() { try { const saved = localStorage.getItem(this.sessionKey); if (saved) return saved; const previous = sessionStorage.getItem(this.sessionKey) || ''; if (previous) this.setKey(previous); return previous; } catch { return ''; } }
-  setKey(key) { try { if (key) localStorage.setItem(this.sessionKey, key); else localStorage.removeItem(this.sessionKey); sessionStorage.removeItem(this.sessionKey); } catch { throw new Error('无法保存密钥，请检查浏览器存储权限。'); } }
+  getKey() { if (this.memoryKey !== undefined) return this.memoryKey; try { const saved = localStorage.getItem(this.sessionKey); if (saved) return saved; const previous = sessionStorage.getItem(this.sessionKey) || ''; if (previous) this.setKey(previous); return previous; } catch { return ''; } }
+  setKey(key) { try { if (key) localStorage.setItem(this.sessionKey, key); else localStorage.removeItem(this.sessionKey); sessionStorage.removeItem(this.sessionKey); this.memoryKey = undefined; } catch {
+    this.memoryKey = key;
+    throw new Error('浏览器无法更新密钥，仅本页使用新值。刷新后请检查原密钥或重新输入。');
+  } }
   mountSettingsPanel(controller) { return mountExtensionPanel(controller); }
   mountWandEntry(controller) { return mountWandEntry(controller); }
   async listModels(endpoint, { signal } = {}) {
@@ -243,7 +272,8 @@ export class TavernHost {
   async generate({ messages, settings, snapshot, signal, onChunk }) {
     const c = this.getContext(), Service = c.ChatCompletionService;
     if (!Service?.sendRequest || !Service?.presetToGeneratePayload) throw new Error('当前酒馆缺少 ChatCompletionService，请使用 SillyTavern 1.15.0～1.18.x。');
-    const memories = [readBaiBaiMemory(), readHoraeMemory()].filter(Boolean);
+    const inject = settings.autoInjectMemory !== false && this.canInjectMemory?.() !== false;
+    const memories = inject ? [readBaiBaiMemory(), readHoraeMemory()].filter(Boolean) : [];
     if (memories.length) {
       messages = [...memories, ...messages];
       if (messages.reduce((size, message) => size + message.content.length, 0) > 1000000) throw new Error('请求输入超过一百万字符的保护上限。');
@@ -283,18 +313,49 @@ export class TavernHost {
       return result;
     } finally { if (settings.apiMode === 'main') c.eventSource.removeListener(c.eventTypes.GENERATION_STARTED, stopIfMainStarts); }
   }
-  async checkUpdate() {
+  // Run independently of opening the library. The built-in updater only
+  // lists display names, and auto_update also opts into automatic installs.
+  async notifyOnStartup(needsMigration, open) {
+    if (this.startupNotified || this.disposed || !globalThis.toastr?.info) return;
+    this.startupNotified = true;
+    try {
+      const options = { positionClass: 'toast-top-right', closeButton: true, timeOut: 12000, escapeHtml: true };
+      if (needsMigration) {
+        const key = 'shunxi:' + this.scope + ':notice-130';
+        try { if (globalThis.localStorage?.getItem(key) === 'shown') return; } catch { /* Optional hint only. */ }
+        globalThis.toastr.info('本次为存储重构升级，请打开瞬息，按照提示进行备份和迁移。', '瞬息 · 1.3.0',
+          { ...options, onclick: open });
+        try { globalThis.localStorage?.setItem(key, 'shown'); } catch { /* Keep the guide available. */ }
+        return;
+      }
+      const context = this.getContext();
+      if (!context.extensionSettings?.notifyUpdates) return;
+      const key = 'shunxi.update-check.v1';
+      const today = new Date().toDateString();
+      if (context.accountStorage.getItem(key) === today) return;
+      context.accountStorage.setItem(key, today);
+      const data = await this.updateStatus(AbortSignal.timeout(12000));
+      if (this.disposed || !data.remoteUrl || data.isUpToDate !== false ||
+          !this.getContext().extensionSettings?.notifyUpdates ||
+          'tavern:' + this.getContext().accountStorage.getItem('shunxi.library.scope.v1') !== this.scope) return;
+      globalThis.toastr.info('请先备份全部资料，再到「扩展管理」更新瞬息并刷新。', '瞬息有可用更新', options);
+    } catch { /* A failed background check must never interrupt startup. */ }
+  }
+  async updateStatus(signal) {
     const match = new URL(this.extensionUrl).pathname.match(/\/scripts\/extensions\/third-party\/([^/]+)\//);
     if (!match) throw new Error('只有通过酒馆扩展安装的 Git 仓库才能检查更新。');
     for (const global of [false, true]) {
-      const response = await fetch('/api/extensions/version', { method: 'POST', headers: this.getContext().getRequestHeaders(), body: JSON.stringify({ extensionName: decodeURIComponent(match[1]), global }) });
+      const response = await fetch('/api/extensions/version', { method: 'POST', signal, headers: this.getContext().getRequestHeaders(), body: JSON.stringify({ extensionName: decodeURIComponent(match[1]), global }) });
       if (response.status === 404) continue;
       if (!response.ok) throw new Error('检查更新失败，请到酒馆扩展管理重试。');
-      const data = await response.json();
-      return !data.remoteUrl ? '当前是本地安装包。发布后请通过 GitHub 仓库地址安装，才能原位更新。'
-        : data.isUpToDate ? '当前仓库已是最新版本。' : '发现新版本。请在酒馆「扩展管理」中更新瞬息，然后刷新页面；不需要卸载。';
+      return response.json();
     }
     throw new Error('未找到扩展安装目录，请到酒馆扩展管理检查。');
   }
-  dispose() { this.disposers.forEach(off => off()); }
+  async checkUpdate() {
+    const data = await this.updateStatus();
+    return !data.remoteUrl ? '当前是本地安装包。发布后请通过 GitHub 仓库地址安装，才能原位更新。'
+      : data.isUpToDate ? '当前仓库已是最新版本。' : '发现新版本。请在酒馆「扩展管理」中更新瞬息，然后刷新页面；不需要卸载。';
+  }
+  dispose() { this.disposed = true; this.memoryKey = undefined; this.disposers.forEach(off => off()); }
 }

@@ -1,5 +1,5 @@
 // Native settings container verified against SillyTavern 1.18.0 public/index.html.
-export function mountExtensionPanel({ enabled, setEnabled, disabled = false }, container = document.getElementById('extensions_settings')) {
+export function mountExtensionPanel({ enabled, setEnabled, soundEnabled = true, setSoundEnabled, disabled = false }, container = document.getElementById('extensions_settings')) {
   if (!container) throw new Error('未找到酒馆扩展设置区域，请刷新页面后重试。');
   const panel = document.createElement('div');
   panel.id = 'shunxi-native-settings';
@@ -11,13 +11,25 @@ export function mountExtensionPanel({ enabled, setEnabled, disabled = false }, c
   const icon = document.createElement('div'); icon.className = 'fa-solid fa-circle-chevron-down inline-drawer-icon down';
   heading.append(title, icon);
   const content = document.createElement('div'); content.className = 'inline-drawer-content';
-  const row = document.createElement('label');
-  row.className = 'checkbox_label';
-  const checkbox = document.createElement('input');
-  checkbox.type = 'checkbox'; checkbox.checked = enabled; checkbox.disabled = disabled;
-  checkbox.addEventListener('change', () => setEnabled(checkbox.checked));
-  row.append(checkbox, document.createTextNode('开启悬浮窗入口'));
+  function option(label, checked, onChange) {
+    const row = document.createElement('label');
+    row.className = 'checkbox_label';
+    const input = document.createElement('input');
+    input.type = 'checkbox'; input.checked = checked; input.disabled = disabled;
+    input.addEventListener('change', () => onChange(input.checked));
+    row.append(input, document.createTextNode(label));
+    content.append(row);
+    return input;
+  }
+  const launcher = option('开启悬浮窗入口', enabled, setEnabled);
+  const sound = option('开启生成提示音', soundEnabled, setSoundEnabled);
   // SillyTavern owns the delegated click handler, animation, icon font and theme styles.
-  content.append(row); drawer.append(heading, content); panel.append(drawer); container.append(panel);
-  return { sync(value, disabled = false) { checkbox.checked = value; checkbox.disabled = disabled; }, dispose() { panel.remove(); } };
+  drawer.append(heading, content); panel.append(drawer); container.append(panel);
+  return {
+    sync(value, disabled = false, soundEnabled = sound.checked) {
+      launcher.checked = value; sound.checked = soundEnabled;
+      launcher.disabled = sound.disabled = disabled;
+    },
+    dispose() { panel.remove(); },
+  };
 }

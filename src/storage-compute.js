@@ -1,8 +1,10 @@
+import { prepareTavernSave } from './tavern-calculation.js';
 import {packAvatars,avatarHash} from './avatar-assets.js';
 import {encodeRecords,canonicalEqual,digest} from './storage-records.js';
 
 // Pure calculations only: workers never open the database or confirm a version.
-export function storageCalculation(kind,value){
+export function storageCalculation(kind,value,session){
+  if(kind==='tavern')return prepareTavernSave(value,session);
   if(kind==='equal')return canonicalEqual(value.a,value.b);
   if(kind==='digest')return digest(value);
   if(kind==='records'){
@@ -24,7 +26,7 @@ export class StorageCompute {
   constructor(){this.pending=new Map();this.sequence=0;this.mode='unused';this.closed=false;}
   run(kind,value){
     if(this.closed)return Promise.reject(Error('资料计算已关闭。'));
-    if(this.mode==='fallback')return Promise.resolve().then(()=>storageCalculation(kind,value));
+    if(this.mode==='fallback')return Promise.resolve().then(()=>storageCalculation(kind,value,this));
     return new Promise((resolve,reject)=>{
       const key=++this.sequence;this.pending.set(key,{resolve,reject,kind,value});
       try{
@@ -47,7 +49,7 @@ export class StorageCompute {
   }
   fallback(){
     this.worker?.terminate();this.worker=null;if(this.url){URL.revokeObjectURL(this.url);this.url=null;}this.mode='fallback';
-    for(const [id,task] of this.pending){this.pending.delete(id);Promise.resolve().then(()=>storageCalculation(task.kind,task.value)).then(task.resolve,task.reject);}
+    for(const [id,task] of this.pending){this.pending.delete(id);Promise.resolve().then(()=>storageCalculation(task.kind,task.value,this)).then(task.resolve,task.reject);}
   }
   close(){
     this.closed=true;this.worker?.terminate();this.worker=null;if(this.url){URL.revokeObjectURL(this.url);this.url=null;}
