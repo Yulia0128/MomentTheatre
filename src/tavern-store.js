@@ -16,13 +16,10 @@ function file(kind, hash) {
 }
 const conflict = () => Error('酒馆资料或编辑设备已变化。请下载本页备份后重新打开，勿同时编辑。');
 export class TavernStore {
-  constructor(remote, { account, key, confirmPrompts, progress = () => {} }) {
+  constructor(remote, { account, progress = () => {} }) {
     this.remote = remote;
     this.account = account;
-    this.key = key;
     this.progress = progress;
-    this.confirmPrompts = confirmPrompts;
-    this.confirmedPrompts = new Set();
     this.tavern = true;
     this.writer = id();
     this.health = { kind: 'reader', writable: false };
@@ -63,19 +60,17 @@ export class TavernStore {
     if (digest(record) !== hash) throw Error('酒馆版本清单校验失败。');
     let layout;
     const data = await unpackBundle(record.bundle, 'tavern-test', h => this.read(file('part', h)), hint => { layout = hint; });
-    const groups = new Map();
-    if (!canonicalEqual(data, tavernState(data, '', false, groups))) throw Error('酒馆资料字段校验失败。');
-    return { record, data, layout, prompts: new Set(groups.keys()) };
+    if (!canonicalEqual(data, tavernState(data))) throw Error('酒馆资料字段校验失败。');
+    return { record, data, layout };
   }
   async open() {
     const head = await this.index();
     if (!head) throw Error('未找到已使用的酒馆资料库，请核对账号和服务器后重试。');
-    const { record, data, prompts, layout } = await this.revision(head.current);
+    const { record, data, layout } = await this.revision(head.current);
     this.layout = layout;
     if (record.parent !== head.previous || record.revision !== head.revision || !canonicalEqual(await this.index(), head)) throw conflict();
     this.head = head;
     this.bundle = record.bundle;
-    this.confirmedPrompts = prompts;
     return data;
   }
   async load() {
@@ -119,26 +114,6 @@ export class TavernStore {
     await this.publish({ ...this.head, writer: this.writer });
     this.health = { kind: 'healthy', writable: true };
   }
-  async prepare(source, migration = false) {
-    const groups = new Map(), secret = this.key();
-    const clean = tavernState(source, secret, migration, groups);
-    await this.approve(groups, secret);
-    return clean;
-  }
-  async approve(groups, secret) {
-    const pending = [];
-    for (const [hash, group] of groups) {
-      if (!this.confirmedPrompts.has(hash)) pending.push({
-        stories: [...group.stories], positions: [...group.positions], lines: group.lines,
-      });
-    }
-    if (pending.length) {
-      if (await this.confirmPrompts?.(pending) !== true) {
-        throw Object.assign(Error('未同意上传预设参数，本次资料未上传。'), { code: 'PROMPT_NOT_CONFIRMED' });
-      }
-      if (secret !== this.key()) throw Error('本机密钥已变化，请重新检查。');
-    }
-  }
   async migrate(source, checkSource, beforeUpload, confirmMerge, expectedHead) {
     const existing = await this.index();
     if (expectedHead !== undefined && !canonicalEqual(existing, expectedHead)) throw conflict();
@@ -147,7 +122,7 @@ export class TavernStore {
     if (existing) {
       const remote = await this.open();
       if (!canonicalEqual(existing, this.head)) throw conflict();
-      const local = tavernState(source, this.key(), true, new Map());
+      const local = tavernState(source, { migration: true });
       const { data, report } = mergeTavernLibraries(remote, local);
       if (await confirmMerge(report, remote, data, existing.revision) !== true) {
         throw Object.assign(Error('已取消合并。'), { code: 'MERGE_CANCELLED' });
@@ -157,7 +132,7 @@ export class TavernStore {
       if (report.unchanged) return { data: remote, unchanged: true };
       candidate = data;
     }
-    const clean = await this.prepare(candidate, true);
+    const clean = tavernState(candidate, { migration: true });
     await checkSource?.();
     await this.assertCurrent();
     await beforeUpload?.(clean);
@@ -218,20 +193,16 @@ export class TavernStore {
       if (failed) throw failed.reason;
     }
     this.progress('正在回读并校验全部资料…');
-    let prompts;
     if (prepared) {
       const received = await this.read(file('version', hash));
       if (digest(received) !== hash || !canonicalEqual(received, record)) throw Error('版本清单回读失败，未发布。');
-      prompts = new Set(prepared.groups.keys());
     } else {
       const verified = await this.revision(hash);
       if (!canonicalEqual(verified.data, data)) throw Error('酒馆回读结果不同，未发布。');
-      prompts = verified.prompts;
     }
     await this.publish({ version: 1, revision, previous, current: hash, writer: this.writer }, checkSource);
     this.bundle = manifest;
     this.layout = layout;
-    this.confirmedPrompts = prompts;
   }
   checkpoint() { this.sequence++; }
   save(state) {
@@ -240,12 +211,10 @@ export class TavernStore {
     this.capturedSequence = sequence;
     const result = this.queue.then(async () => {
       if (!this.head) throw conflict();
-      const started = performance.now(), secret = this.key();
+      const started = performance.now();
       const known = validateBundle(this.bundle, 'tavern-test');
-      const prepared = await this.compute.run('tavern', { state: snapshot, secret, known, layout: this.layout });
+      const prepared = await this.compute.run('tavern', { state: snapshot, known, layout: this.layout });
       const computed = performance.now();
-      if (secret !== this.key()) throw Error('本机密钥已变化，请重新检查。');
-      await this.approve(prepared.groups, secret);
       this.lastSave = { changed: 0 };
       await this.commit(null, undefined, prepared);
       Object.assign(this.lastSave, { computeMs: Math.round(computed - started), commitMs: Math.round(performance.now() - computed), mode: this.compute.mode });

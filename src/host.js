@@ -314,7 +314,7 @@ export class TavernHost {
       if (needsMigration) {
         const key = 'shunxi:' + this.scope + ':notice-130';
         try { if (globalThis.localStorage?.getItem(key) === 'shown') return; } catch { /* Optional hint only. */ }
-        globalThis.toastr.info('本次为存储重构升级，请备份全部资料，按照提示进行迁移。', '瞬息 · 1.3.0',
+        globalThis.toastr.info('本次为存储重构升级，请打开瞬息，按照提示进行备份和迁移。', '瞬息 · 1.3.0',
           { ...options, onclick: open });
         try { globalThis.localStorage?.setItem(key, 'shown'); } catch { /* Keep the guide available. */ }
         return;

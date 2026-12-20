@@ -1642,33 +1642,6 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
       el('div',{class:'actions'},button('上传到云端',()=>sync?.run('upload'),{disabled:!sync}),button('从云端下载',()=>sync?.run('download'),{disabled:!sync}),button('查看保留副本',syncCopies),button('下载同步前备份',recovery)),
       el('p',{class:'muted','data-sync-status':true,role:'status',hidden:!syncStatusText()},syncStatusText()));
   }
-  let privacyDialog = null;
-  function confirmPrompts(groups) {
-    if (disposed || privacyDialog) return false;
-    return new Promise(resolve => {
-      const details = groups.map(({ stories, positions, lines }, i) =>
-        el('div', { class: 'prompt-review-group' },
-          el('strong', {}, '第 ' + (i + 1) + ' 组 · ' + stories.length + ' 篇番外'),
-          el('p', {}, '提示词第 ' + positions.join('、') + ' 项 · 第 ' + lines.join('、') + ' 行'),
-          el('details', {}, el('summary', {}, '查看番外编号'), el('p', {}, stories.join('、')))));
-      const consent = el('input', { type: 'checkbox' });
-      const proceed = button('确认并继续', () => {
-        if (consent.checked) pop.close('approved');
-      }, { class: 'primary', disabled: true });
-      consent.addEventListener('change', () => { proceed.disabled = !consent.checked; });
-      const pop = popup('核对预设中的 key 参数', el('div', { class: 'prompt-review' },
-        el('p', {}, '番外编号按将要写入的资料排序。以下提示词含 ?key= 或 &key=，可能是普通参数，也可能是访问凭据。相同提示词已合并。'),
-        details,
-        el('p', {}, '继续会将提示词和参数值原样存入酒馆。能读取服务器文件的人也能看到。用途不明时请取消并核对预设。'),
-        el('label', { class: 'check-row' }, consent, '我已核对，允许上传以上提示词及参数值')),
-      [button('取消', () => pop.close()), proceed]);
-      privacyDialog = pop;
-      pop.addEventListener('close', () => {
-        privacyDialog = null;
-        resolve(!disposed && pop.returnValue === 'approved');
-      }, { once: true });
-    });
-  }
   let mergeDialog = null;
   function confirmMerge(report, remote, result, revision, local) {
     if (disposed || mergeDialog) return false;
@@ -1699,7 +1672,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
   }
   async function trialStore(progress) {
     const { remote, account } = await host.tavernFiles();
-    return new TavernStore(remote, { account, key: () => host.getKey(), progress, confirmPrompts });
+    return new TavernStore(remote, { account, progress });
   }
   function libraryCounts(data) {
     const chapters = data.stories.reduce((sum, story) => sum + story.chapters.length, 0);
@@ -1730,7 +1703,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
       !trial && host.tavernFiles ? button('迁移到酒馆', () => legacyOperation(false), { class: 'outline' }) : null,
       canClean ? el('div', { class: 'actions legacy-actions' },
         !local?.startsWith('migrated:') ? button('迁入本机旧资料', () => legacyOperation(false), { class: 'outline' }) : null,
-        button('清理本机旧资料', () => legacyOperation(true), { class: 'cleanup-danger' })) : null);
+        button('清除本机旧资料', () => legacyOperation(true), { class: 'cleanup-danger' })) : null);
   }
   async function freezeStorage(operation) {
     if (task || editing || sync?.running || restoringBackup) throw Error('请先结束生成、编辑和同步。');
@@ -1757,7 +1730,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
     return new Promise(resolve => {
       const consent = el('input', { type: 'checkbox' });
       const error = el('p', { role: 'alert' });
-      const proceed = button(cleanup ? '永久清理本机旧库' : '下一步，核对数量', () => {
+      const proceed = button(cleanup ? '永久清除本机旧库' : '下一步，核对数量', () => {
         if (consent.checked && !differences) pop.close('approved');
       }, { class: cleanup ? 'cleanup-danger' : 'primary', disabled: true });
       consent.addEventListener('change', () => { proceed.disabled = !consent.checked; });
@@ -1767,7 +1740,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
           error.textContent = '请在下载列表确认 ZIP 已保存。';
         } catch { error.textContent = '备份生成失败，请确认已有可用备份后再继续。'; }
       }, { class: 'outline' });
-      const pop = popup(cleanup ? '清理本机旧资料' : '确认本机备份', el('div', { class: 'prompt-review' },
+      const pop = popup(cleanup ? '清除本机旧资料' : '确认本机备份', el('div', { class: 'prompt-review' },
         el('strong', {}, '当前浏览器'), el('p', {}, librarySummary(data)),
         store?.tavern ? [el('strong', {}, '酒馆资料库'), el('p', {}, librarySummary(state))] : null,
         el('p', {}, cleanup
@@ -1793,7 +1766,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
   async function legacyOperation(cleanup) {
     if (busyAction || task || editing || restoringBackup || sync?.running || loading) return notify('请先完成当前操作。');
     if (store?.tavern && store.failed) return notify('请先重试保存酒馆资料。');
-    const info = el('p', { role: 'status' }, '正在核对本机资料…');
+    const info = el('div', { role: 'status' }, '正在核对本机资料…');
     const done = button('完成', () => pop.close(), { hidden: true });
     const pop = popup(cleanup ? '清理旧库' : '迁移旧资料', info, [done]);
     pop.inert = true;
@@ -1837,7 +1810,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
         };
         const verified = cleanup && await server.load();
         const differences = cleanup && preference.read() !== 'migrated:' + source.receipt &&
-          !mergeTavernLibraries(verified, tavernState(snapshot, host.getKey(), true, new Map())).report.unchanged;
+          !mergeTavernLibraries(verified, tavernState(snapshot, { migration: true })).report.unchanged;
         if (!await confirmBackup(snapshot, cleanup, differences)) { pop.close(); return; }
         await check();
         if (cleanup) {
@@ -1847,7 +1820,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
           });
           cleanedHere = true;
           preference.remember(true);
-          info.textContent = complete ? '已清理本机旧资料，酒馆资料和独立密钥未修改。' : '旧库已清理，输入日志有变化或无法清理，已保留。';
+          info.textContent = complete ? '已清除本机旧资料，酒馆资料和独立密钥未修改。' : '旧库已清理，输入日志有变化或无法清理，已保留。';
           render();
           return;
         }
@@ -1863,15 +1836,16 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
         if (!ready) { pop.close(); return; }
         const remembered = preview || await preference.complete();
         const outcome = result.unchanged ? '核对完成，酒馆库未修改' : result.merged ? '合并完成' : '迁移完成';
-        info.textContent = outcome + ' · ' + librarySummary(result.data) + '。已自动进入酒馆资料库。核对无误后，可在设置里清理本机旧资料。' +
-          (remembered ? '' : '本机无法保存完成标记，刷新后可能再次提示。');
+        info.textContent = outcome + ' · ' + librarySummary(result.data) + '。已自动进入酒馆资料库。';
+        if (!preview) info.append(el('p', {}, '确认酒馆资料完整、备份已保存后，建议前往「设置 → 数据与存储 → 清除本机旧资料」，删除之前保存在当前浏览器里的瞬息数据，释放空间。'));
+        if (!remembered) info.append(el('p', {}, '本机无法保存完成标记，刷新后可能再次提示。'));
       } finally { await source.close(); }
     };
     try {
       if (ready) await freezeStorage(run);
       else await run();
     } catch (error) {
-      info.textContent = ['PROMPT_NOT_CONFIRMED', 'MERGE_CANCELLED'].includes(error.code)
+      info.textContent = error.code === 'MERGE_CANCELLED'
         ? '已取消迁移。未上传本次资料。' : errorRecord(error, '旧资料', host.getKey()).message;
     } finally {
       busyAction = false;
@@ -2240,5 +2214,5 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
   host.onCharacterChange?.(() => { if (ready) refreshCatalog(false); });
   if (preview) open();
   const initialLoad = initialize();
-  return { open, ready: initialLoad, retry: initialize, async dispose() { disposed = true; privacyDialog?.close(); mergeDialog?.close(); legacyDialog?.close(); autoSync?.dispose(); finishedSound.dispose(); wandEntry?.dispose(); fullscreen.dispose(); sync?.dispose(); stop(); launcherObserver.disconnect(); filterObserver.disconnect(); filterLayouts.clear(); clearTimeout(saveTimer); clearTimeout(noticeTimer); if (imageCommit) await imageCommit.catch(() => {}); if (ready&&store.health.writable&&inputDirty&&!restoringBackup) await store.save(state).catch(() => {}); await store?.close(); host.dispose(); window.removeEventListener('message', onReaderMessage); window.removeEventListener('resize', placeLauncher); window.removeEventListener('beforeunload', beforeUnload); window.removeEventListener('pagehide', flushInputs); document.removeEventListener('visibilitychange', onVisibilityChange); window.removeEventListener('online',onOnline);window.removeEventListener('offline',onOffline);nativePanel?.dispose(); launcher.remove(); removeLauncherStyle(); root.remove(); } };
+  return { open, ready: initialLoad, retry: initialize, async dispose() { disposed = true; mergeDialog?.close(); legacyDialog?.close(); autoSync?.dispose(); finishedSound.dispose(); wandEntry?.dispose(); fullscreen.dispose(); sync?.dispose(); stop(); launcherObserver.disconnect(); filterObserver.disconnect(); filterLayouts.clear(); clearTimeout(saveTimer); clearTimeout(noticeTimer); if (imageCommit) await imageCommit.catch(() => {}); if (ready&&store.health.writable&&inputDirty&&!restoringBackup) await store.save(state).catch(() => {}); await store?.close(); host.dispose(); window.removeEventListener('message', onReaderMessage); window.removeEventListener('resize', placeLauncher); window.removeEventListener('beforeunload', beforeUnload); window.removeEventListener('pagehide', flushInputs); document.removeEventListener('visibilitychange', onVisibilityChange); window.removeEventListener('online',onOnline);window.removeEventListener('offline',onOffline);nativePanel?.dispose(); launcher.remove(); removeLauncherStyle(); root.remove(); } };
 }
