@@ -1,3 +1,27 @@
+// The shared tavern library intentionally omits device-specific launcher settings.
+export function launcherPreferences(scope, storage) {
+  const key = 'shunxi:' + scope + ':launcher-v1';
+  const position = (x, y) => Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null;
+  let value = null;
+  try {
+    const saved = JSON.parse(storage?.getItem(key) ?? 'null');
+    if (typeof saved?.enabled === 'boolean') {
+      const { enabled, x, y } = saved;
+      value = { enabled, position: position(x, y) };
+    }
+  } catch { /* An unreadable preference must not prevent startup. */ }
+  return {
+    get current() { return value; },
+    save({ launcherEnabled, launcher }) {
+      value = { enabled: launcherEnabled !== false, position: position(launcher?.x, launcher?.y) };
+      try {
+        storage.setItem(key, JSON.stringify({ enabled: value.enabled, ...value.position }));
+        return true;
+      } catch { return false; }
+    },
+  };
+}
+
 // Only the launcher is public light DOM. Its ID-scoped stylesheet travels logically
 // with it when a collector reparents the button; the application stays in Shadow DOM.
 export function installLauncherStyle(document) {

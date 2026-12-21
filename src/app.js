@@ -8,7 +8,7 @@ import { branchesOf, branchTitle, forkStory } from './story-branches.js';
 import { limitDraftStories } from './draft-retention.js';
 import { readerFullscreen, readingIcon } from './reader-fullscreen.js';
 import { USER_AVATAR, CHAR_AVATAR } from './avatar-data.js';
-import { installLauncherStyle } from './launcher.js';
+import { installLauncherStyle, launcherPreferences } from './launcher.js';
 import { completionSound } from './completion-sound.js';
 import { filterScripts, newScriptDraft, saveScriptDraft, scriptModeLabel, scriptToPrompt, parseTags, parseScriptImport, prepareScriptImport } from './scripts.js';
 import { migrateStickerCatalogue } from './default-stickers.js';
@@ -102,6 +102,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
   let libraryAttempted = false;
   const libraryLocation = new LibraryLocation(host.scope);
   const preference = host.tavernFiles && !preview ? tavernPreference(host.scope, libraryLocation.storage) : null;
+  const localLauncher = preference && launcherPreferences(host.scope, libraryLocation.storage);
   let catalog = { characters: [], personas: [], books: [], presets: [] };
   let tab = 'generate', storyId = null, chapterIndex = 0, continuationOpen = false;
   let category = 'all', tag = '', query = '', skinPreview = 'prose', task = null, editing = false, editText = '';
@@ -134,6 +135,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
   shadow.append(startupStyle);
   window.addEventListener('message', onReaderMessage);
   const launcher = button('', () => open(), { id: 'shunxi-floating-launcher', class: 'launcher shunxi-floating-ball', slot: 'launcher', 'data-theme': 'day', 'aria-label': '打开瞬息番外小剧场', title: '瞬息 · 拖动可移动，点击打开' });
+  launcher.hidden = localLauncher?.current?.enabled === false;
   launcher.append(mobius(), el('span', { class: 'unread', hidden: true }));
   const dialog = el('dialog', { class: 'shell', 'aria-label': '瞬息番外小剧场' });
   const content = el('div', { class: 'workspace' });
@@ -286,7 +288,29 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
     state.settings.generationSound = value;
     scheduleSave();
   }
-  function setLauncherEnabled(value) { if (!ready) { nativePanel?.sync(!launcher.hidden, true); return; } state.settings.launcherEnabled = value; launcher.hidden = !value; nativePanel?.sync(value); if (!store.tavern) scheduleSave(); }
+  function rememberLauncher(settings) {
+    if (!localLauncher && !store?.tavern) return scheduleSave();
+    if (localLauncher && !localLauncher.save(settings)) {
+      globalThis.toastr?.warning?.('本机存储空间不足或不可用，悬浮窗设置仅本次生效。', '瞬息');
+    }
+  }
+  function applyLauncher() {
+    const saved = store.tavern && localLauncher?.current;
+    if (saved) {
+      state.settings.launcherEnabled = saved.enabled;
+      if (saved.position) state.settings.launcher = { ...saved.position };
+    }
+    launcher.hidden = state.settings.launcherEnabled === false;
+    nativePanel?.sync(!launcher.hidden, !store.health.writable, state.settings.generationSound !== false);
+    placeLauncher();
+  }
+  function setLauncherEnabled(value) {
+    if (!ready) { nativePanel?.sync(!launcher.hidden, true); return; }
+    state.settings.launcherEnabled = value;
+    launcher.hidden = !value;
+    nativePanel?.sync(value);
+    rememberLauncher(state.settings);
+  }
   async function action(fn) { if (busyAction||store?.health.writable===false) return; busyAction = true; try { await fn(); } catch (e) { report(e); } finally { busyAction = false; } }
   async function open() {
     unread = false;
@@ -1830,6 +1854,9 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
         const result = await next.migrate(snapshot, check, async candidate => {
           if (!expected && !await confirmDestination(snapshot, false, false, candidate)) throw Object.assign(Error('已取消迁移。'), { code: 'MERGE_CANCELLED' });
         }, (report, remote, data, revision) => confirmMerge(report, remote, data, revision, snapshot), expected);
+        if (localLauncher && !localLauncher.current && (!snapshot.settings.launcherEnabled || Number.isFinite(snapshot.settings.launcher?.x))) {
+          rememberLauncher(snapshot.settings);
+        }
         preference?.migrated(source.receipt);
         next.progress = () => {};
         await initialize(false, false, 'tavern', { store: next, data: result.data });
@@ -1957,7 +1984,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
           const verified=await store.load();
           if(!store.health.writable)throw Error('恢复资料未通过重新读取检查，原记录已保留。');
           checkRoute();state=verified;inputDirty=false;store.onStatus?.();
-          storyId = state.stories[0]?.id || null; root.dataset.theme = launcher.dataset.theme = state.settings.theme; launcher.hidden = !state.settings.launcherEnabled; nativePanel?.sync(state.settings.launcherEnabled, false, state.settings.generationSound !== false); render(); notify('备份已恢复并确认保存。');
+          storyId = state.stories[0]?.id || null; root.dataset.theme = launcher.dataset.theme = state.settings.theme; applyLauncher(); render(); notify('备份已恢复并确认保存。');
         }catch(error){
           if(saved||error.code==='LIBRARY_LOCATION_CHANGED'){store.health={kind:'unavailable',writable:false,issues:[{stage:error.code==='LIBRARY_LOCATION_CHANGED'?'location':'restore'}]};store.onHealth?.(store.health);}
           throw error;
@@ -1992,7 +2019,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
   }
   function placeLauncher() {
     if (launcher.parentElement !== root) return; // The collector owns docked positioning.
-    const position = state?.settings.launcher || {}, size = 32;
+    const position = state?.settings.launcher || localLauncher?.current?.position || {}, size = 32;
     const x = Math.max(8, Math.min(innerWidth - size - 8, position.x ?? innerWidth - size - 18));
     const y = Math.max(8, Math.min(innerHeight - size - 8, position.y ?? innerHeight * 0.65));
     launcher.style.left = `${x}px`; launcher.style.top = `${y}px`;
@@ -2000,7 +2027,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
   let drag = null, wasDragged = false;
   launcher.addEventListener('pointerdown', e => { if (!ready || e.button !== 0 || launcher.parentElement !== root) return; drag = { x: e.clientX, y: e.clientY, left: parseFloat(launcher.style.left), top: parseFloat(launcher.style.top) }; wasDragged = false; launcher.setPointerCapture(e.pointerId); });
   launcher.addEventListener('pointermove', e => { if (!drag || launcher.parentElement !== root) return; const dx = e.clientX - drag.x, dy = e.clientY - drag.y; if (Math.abs(dx) + Math.abs(dy) < 6 && !wasDragged) return; wasDragged = true; state.settings.launcher = { x: drag.left + dx, y: drag.top + dy }; placeLauncher(); });
-  launcher.addEventListener('pointerup', () => { if (wasDragged && !store?.tavern) scheduleSave(); drag = null; });
+  launcher.addEventListener('pointerup', () => { if (drag && wasDragged && ready) rememberLauncher(state.settings); drag = null; });
   launcher.addEventListener('pointercancel', () => { drag = null; });
   launcher.addEventListener('click', e => { if (wasDragged) { e.stopImmediatePropagation(); e.preventDefault(); wasDragged = false; } }, true);
   const launcherObserver = new MutationObserver(() => {
@@ -2014,7 +2041,6 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
   const onOffline = () => { autoSync?.pause(); if(state?.settings.autoSync)autoSync?.status('网络已断开 · 有修改尚未同步时，将在联网并空闲后重试。'); };
   const beforeUnload = e => { flushInputs(); if (task || editing || restoringBackup || store?.tavern && (inputDirty || store.failed || store.pending)) { e.preventDefault(); e.returnValue = ''; } };
   window.addEventListener('resize', placeLauncher); window.addEventListener('beforeunload', beforeUnload);
-  launcher.hidden = false;
   try { nativePanel = host.mountSettingsPanel?.({ enabled: !launcher.hidden, setEnabled: setLauncherEnabled, setSoundEnabled, disabled: true }); } catch (error) { report(error); }
   try { wandEntry = host.mountWandEntry?.({ open }); } catch (error) { report(error); }
   window.addEventListener('pagehide', flushInputs); document.addEventListener('visibilitychange', onVisibilityChange);
@@ -2190,10 +2216,9 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
         if (store.health.writable) resumeEditorDraft();
         ready = true;
         root.dataset.theme = launcher.dataset.theme = state.settings.theme;
-        launcher.hidden = state.settings.launcherEnabled === false;
-        nativePanel?.sync(!launcher.hidden, !store.health.writable, state.settings.generationSound !== false);
+        applyLauncher();
         themeButton.disabled = !store.health.writable; themeButton.replaceChildren(windowIcon(state.settings.theme));
-        placeLauncher(); content.replaceChildren(); panes.clear(); render();
+        content.replaceChildren(); panes.clear(); render();
         if (store.tavern) refreshTrialStatus(); else initializeSync();
         if (fresh) notify('已进入新的本地资料库，可以继续使用瞬息。');
         else if(store.notices?.has('interrupted'))notify('上次保存被打断，已恢复最近确认的资料；未完成内容另行保留，上次修改可能未保存。');
