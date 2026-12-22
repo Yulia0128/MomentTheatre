@@ -8,7 +8,7 @@ const archiveName = '迁入待整理';
 
 // Both inputs have already passed the full library checks. Keep the server's
 // order and references intact. Resolve dependencies before comparing children.
-export function mergeTavernLibraries(remote, local) {
+export function mergeTavernLibraries(remote, local, equal = canonicalEqual) {
   const data = { ...remote, settings: { ...remote.settings } };
   const report = { rows: [], archived: 0, left: [], imported: [], converted: false };
   function counter(label) {
@@ -21,9 +21,9 @@ export function mergeTavernLibraries(remote, local) {
   let drafts = remote.stories.filter(isDraft).length;
   if (drafts > DRAFT_LIMIT) throw Error('酒馆未收藏番外已超过上限，请先整理。');
   function matches(kind, actual, row) {
-    if (canonicalEqual(actual, row)) return true;
+    if (equal(actual, row)) return true;
     return kind === 'stories' && isDraft(row) && archive && actual.saved &&
-      canonicalEqual(actual, archived(row));
+      equal(actual, archived(row));
   }
   function archived(row) {
     return { ...row, saved: true, categoryIds: [...new Set([...row.categoryIds, archive.id])] };
@@ -150,7 +150,7 @@ export function mergeTavernLibraries(remote, local) {
   else if (edit) single(data, 'editorDraft', { ...edit, storyId: stories.get(edit.storyId) }, '番外编辑草稿');
   if (sticker) single(data.settings, 'stickerDraft', { ...sticker, index: sticker.index === null ? null : indices[sticker.index] }, '表情编辑草稿');
   single(data.settings, 'stickerBatchDraft', local.settings.stickerBatchDraft, '批量表情草稿');
-  if (!canonicalEqual(normalizeState(data), data)) throw Error('合并会截断或改变资料，已停止。请保留两端备份。');
-  report.unchanged = canonicalEqual(remote, data);
+  if (!equal(normalizeState(data), data)) throw Error('合并会截断或改变资料，已停止。请保留两端备份。');
+  report.unchanged = equal(remote, data);
   return { data, report };
 }

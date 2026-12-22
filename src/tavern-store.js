@@ -3,7 +3,7 @@ import { canonicalEqual, digest, seal, unseal } from './storage-records.js';
 import { packBundle, unpackBundle, validateBundle, validatePart } from './data-bundle.js';
 import { mergeTavernLibraries } from './tavern-merge.js';
 import { StorageCompute } from './storage-compute.js';
-import { tavernState } from './tavern-calculation.js';
+import { equalLibrary, tavernState } from './tavern-calculation.js';
 export { tavernState };
 
 // This trial owns only this namespace. Never pass a filename from a manifest to fetch.
@@ -16,8 +16,10 @@ function file(kind, hash) {
 }
 const conflict = () => Error('酒馆资料或编辑设备已变化。请下载本页备份后重新打开，勿同时编辑。');
 export class TavernStore {
-  constructor(remote, { account, progress = () => {} }) {
+  constructor(remote, { account, progress = () => {}, lowMemory = false }) {
     this.remote = remote;
+    this.lowMemory = lowMemory;
+    this.equal = lowMemory ? equalLibrary : canonicalEqual;
     this.account = account;
     this.progress = progress;
     this.tavern = true;
@@ -59,8 +61,8 @@ export class TavernStore {
     const record = await this.read(file('version', hash));
     if (digest(record) !== hash) throw Error('酒馆版本清单校验失败。');
     let layout;
-    const data = await unpackBundle(record.bundle, 'tavern-test', h => this.read(file('part', h)), hint => { layout = hint; });
-    if (!canonicalEqual(data, tavernState(data))) throw Error('酒馆资料字段校验失败。');
+    const data = await unpackBundle(record.bundle, 'tavern-test', h => this.read(file('part', h)), hint => { layout = hint; }, this.lowMemory);
+    if (!this.equal(data, tavernState(data))) throw Error('酒馆资料字段校验失败。');
     return { record, data, layout };
   }
   async open() {
@@ -117,13 +119,14 @@ export class TavernStore {
   async migrate(source, checkSource, beforeUpload, confirmMerge, expectedHead) {
     const existing = await this.index();
     if (expectedHead !== undefined && !canonicalEqual(existing, expectedHead)) throw conflict();
-    if (this.head || (existing && !confirmMerge)) throw Error('已有酒馆测试库，已阻止重复迁移。请打开现有副本核对。');
+    if (this.head || (existing && !confirmMerge)) throw Error('已有酒馆资料库，已阻止重复迁移。请打开现有副本核对。');
     let candidate = source;
+    const conversion = { migration: true, lowMemory: this.lowMemory };
     if (existing) {
       const remote = await this.open();
       if (!canonicalEqual(existing, this.head)) throw conflict();
-      const local = tavernState(source, { migration: true });
-      const { data, report } = mergeTavernLibraries(remote, local);
+      const local = tavernState(source, conversion);
+      const { data, report } = mergeTavernLibraries(remote, local, this.equal);
       if (await confirmMerge(report, remote, data, existing.revision) !== true) {
         throw Object.assign(Error('已取消合并。'), { code: 'MERGE_CANCELLED' });
       }
@@ -132,14 +135,14 @@ export class TavernStore {
       if (report.unchanged) return { data: remote, unchanged: true };
       candidate = data;
     }
-    const clean = tavernState(candidate, { migration: true });
+    const clean = tavernState(candidate, conversion);
     await checkSource?.();
     await this.assertCurrent();
     await beforeUpload?.(clean);
     await checkSource?.();
     await this.commit(clean, checkSource);
     const published = this.head, data = await this.open();
-    if (!canonicalEqual(published, this.head) || !canonicalEqual(data, clean)) throw conflict();
+    if (!canonicalEqual(published, this.head) || !this.equal(data, clean)) throw conflict();
     return { data, merged: !!existing };
   }
   async existingParts(hashes) {
@@ -157,7 +160,7 @@ export class TavernStore {
   }
   async commit(data, checkSource, prepared = null) {
     await this.assertCurrent();
-    const { manifest, blocks, layout } = prepared ?? packBundle(data, 'tavern-test');
+    const { manifest, blocks, layout } = prepared ?? packBundle(data, 'tavern-test', null, null, this.lowMemory);
     if (this.bundle?.checksum === manifest.checksum) return;
     const previous = this.head?.current ?? null;
     const revision = (this.head?.revision || 0) + 1;
@@ -179,8 +182,9 @@ export class TavernStore {
     await this.guard();
     await this.remote.write(file('version', hash), record);
     const changes = [...blocks].filter(([key]) => !known.has(key));
-    for (let i = 0; i < changes.length; i += 4) {
-      const batch = changes.slice(i, i + 4);
+    const width = this.lowMemory && !prepared ? 1 : 4;
+    for (let i = 0; i < changes.length; i += width) {
+      const batch = changes.slice(i, i + width);
       this.progress('正在核对分块 ' + (i + batch.length) + ' / ' + changes.length);
       if (batch.some(([key]) => !existing.has(key))) await this.guard();
       // Drain in-flight requests before a failed commit can be retried.
@@ -192,13 +196,17 @@ export class TavernStore {
       const failed = results.find(result => result.status === 'rejected');
       if (failed) throw failed.reason;
     }
+    if (this.lowMemory && !prepared) {
+      blocks.clear();
+      changes.length = 0;
+    }
     this.progress('正在回读并校验全部资料…');
     if (prepared) {
       const received = await this.read(file('version', hash));
       if (digest(received) !== hash || !canonicalEqual(received, record)) throw Error('版本清单回读失败，未发布。');
     } else {
       const verified = await this.revision(hash);
-      if (!canonicalEqual(verified.data, data)) throw Error('酒馆回读结果不同，未发布。');
+      if (!this.equal(verified.data, data)) throw Error('酒馆回读结果不同，未发布。');
     }
     await this.publish({ version: 1, revision, previous, current: hash, writer: this.writer }, checkSource);
     this.bundle = manifest;

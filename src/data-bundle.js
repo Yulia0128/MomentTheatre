@@ -10,12 +10,16 @@ const bytes = text => new TextEncoder().encode(text).length;
 
 // Still a v2 JSON document. Anchor cuts to story IDs, never array indices.
 // The layout is an in-memory hint only, rebuilt even for test.7 documents.
-function storyDocument(data) {
+function storyDocument(data, match = null) {
   const pieces = [], starts = new Map(), preferred = new Set();
+  let matches = true;
   let size = 0, group = 0;
   const add = (key, text, separate) => {
     if (separate || size - group >= 65536) { preferred.add(size); group = size; }
-    starts.set(key, size); pieces.push(text); size += text.length;
+    starts.set(key, size);
+    if (match === null) pieces.push(text);
+    else if (!match.startsWith(text, size)) matches = false;
+    size += text.length;
   };
   const fields = Object.keys(data);
   for (const [i, field] of fields.entries()) {
@@ -29,8 +33,9 @@ function storyDocument(data) {
       add('endStories', ']', true);
     } else add(field, prefix + JSON.stringify(data[field]), false);
   }
-  pieces.push('}');
-  const text = pieces.join('');
+  if (match === null) pieces.push('}');
+  else if (!matches || match.length !== size + 1 || !match.endsWith('}')) return null;
+  const text = match ?? pieces.join('');
   const positions = [...starts];
   const limits = new Map(positions.map(([key], i) => [key, positions[i+1]?.[1] ?? text.length]));
   function layout(lengths) {
@@ -75,14 +80,15 @@ function storyDocument(data) {
 // A new map replaces the previous one each save. Never trust an ID, length
 // or timestamp as evidence that a chunk has not changed.
 const recentParts = new WeakMap();
-export function packBundle(value, kind, previousLayout = null, session = null) {
+export function packBundle(value, kind, previousLayout = null, session = null, lowMemory = false) {
   const { data, assets } = packAvatars(value), blocks = new Map(); let total = 0;
   const story = kind === 'tavern-test' ? storyDocument(data) : null;
   const cache = session && story?.text.length <= 8 * 1024 * 1024 ? new Map() : null;
   const previous = cache && recentParts.get(session);
   if (session) recentParts.delete(session);
   const split = (text, cuts = [text.length], memo = null) => {
-    total += bytes(text); if (total > BUNDLE_LIMIT) throw new Error('本次资料超过 512 MB，请先按分类分批导出并整理资料。');
+    if (!lowMemory) total += bytes(text);
+    if (total > BUNDLE_LIMIT) throw new Error('本次资料超过 512 MB，请先按分类分批导出并整理资料。');
     const parts = [];
     let at = 0;
     for (let start = 0; start < text.length;) {
@@ -90,6 +96,11 @@ export function packBundle(value, kind, previousLayout = null, session = null) {
       let end = Math.min(start + PART_CHARS, cuts[at]);
       if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
       const content = text.slice(start, end);
+      // Avoid allocating an additional UTF-8 buffer the size of the whole library.
+      if (lowMemory) {
+        total += bytes(content);
+        if (total > BUNDLE_LIMIT) throw new Error('本次资料超过 512 MB，请先按分类分批导出并整理资料。');
+      }
       const hash = (memo && previous?.get(content)) || sha256(content);
       memo?.set(content, hash);
       parts.push(hash); blocks.set(hash, { format: 'momenttheatre-part', version: 1, content }); start = end;
@@ -127,30 +138,40 @@ export function validatePart(part, hash) {
   if (part?.format !== 'momenttheatre-part' || part.version !== 1 || typeof part.content !== 'string' || part.content.length > PART_CHARS || sha256(part.content) !== hash) fail();
   return part.content;
 }
-export async function unpackBundle(manifest, kind, readPart, onLayout) {
+export async function unpackBundle(manifest, kind, readPart, onLayout, lowMemory = false) {
   const hashes = validateBundle(manifest, kind), blocks = new Map(); let actual = 0;
+  const lengths = lowMemory ? new Map() : null;
   let loaded = 0;
-  const batch = kind === 'tavern-test' ? 4 : 1;
+  const batch = kind === 'tavern-test' && !lowMemory ? 4 : 1;
   for (let i = 0; i < hashes.length; i += batch) {
     await Promise.all(hashes.slice(i, i + batch).map(async hash => {
       const part = validatePart(await readPart(hash), hash);
-      loaded += bytes(part); if (loaded > manifest.bytes) fail(); blocks.set(hash, part);
+      const length = bytes(part);
+      lengths?.set(hash, length);
+      loaded += length; if (loaded > manifest.bytes) fail(); blocks.set(hash, part);
     }));
   }
   const join = list => {
     const parts = list.map(hash => {
-      const part = blocks.get(hash); actual += bytes(part);
+      const part = blocks.get(hash); actual += lengths?.get(hash) ?? bytes(part);
       if (actual > manifest.bytes || actual > BUNDLE_LIMIT) fail(); return part;
     });
     return parts.join('');
   };
   let data;
-  const document = join(manifest.document);
-  try { data = JSON.parse(document); } catch { fail(); }
-  if (onLayout && kind === 'tavern-test') {
-    const story = storyDocument(data);
-    onLayout(document === story.text ? story.layout(manifest.document.map(hash => blocks.get(hash).length)) : null);
+  let document = join(manifest.document);
+  const sizes = onLayout && kind === 'tavern-test' ? manifest.document.map(hash => blocks.get(hash).length) : null;
+  if (lowMemory) {
+    // Some content hashes can occur in both lists. Keep all image blocks until hydration.
+    const imageParts = new Set(Object.values(manifest.images).flat());
+    for (const hash of manifest.document) if (!imageParts.has(hash)) blocks.delete(hash);
   }
+  try { data = JSON.parse(document); } catch { fail(); }
+  if (sizes) {
+    const story = storyDocument(data, lowMemory ? document : null);
+    onLayout(document === story?.text ? story.layout(sizes) : null);
+  }
+  document = null;
   const refs = avatarReferences(data), assets = new Map();
   if (refs.size !== Object.keys(manifest.images).length) fail();
   for (const [hash, list] of Object.entries(manifest.images)) {

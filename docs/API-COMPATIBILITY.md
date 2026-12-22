@@ -1,16 +1,20 @@
 # 酒馆原生接口与兼容范围
 
-## 1.3.0-test.10 · TauriTavern 本机资料库
+## 1.3.2-test.1 · iOS TT 迁移
+
+仅在 TT 默认单用户环境且 __TAURITAVERN_HOST__.platform 为 ios 时启用。迁移逐块上传，资料库读取按顺序进行。保留校验和、完整回读、版本核对与跨设备文件格式。桌面模拟结果仍需 iPhone 实机验证。
+
+## 1.3.0 · TauriTavern 本机资料库
 
 依据 [TT v2.5.1 宿主约定](https://github.com/Darkatse/TauriTavern/blob/v2.5.1/docs/FrontendHostContract.md) 和 `src/init.js`，同时检查 `__TAURI_RUNNING__` 与 `__TAURITAVERN__`。[设置服务](https://github.com/Darkatse/TauriTavern/blob/v2.5.1/src-tauri/crates/tt-application/src/services/settings_service.rs#L582) 关闭账户功能，[用户路由](https://github.com/Darkatse/TauriTavern/blob/v2.5.1/src/tauri/main/routes/user-routes.js) 缺少 GET /api/users/me。仅当 `src/scripts/user.js` 的 accountsEnabled 为 false 且 getCurrentUserHandle() 返回 default-user 时，TT 可在本机核对身份与原 accountStorage 资料库标识。其他环境保留远端校验，接口报错不降级。
 
-沿用 [文件接口](https://github.com/Darkatse/TauriTavern/blob/v2.5.1/src/tauri/main/routes/resource-routes.js)、分块读回校验与旧库标识。真机需核验迁移、重启读取和再次保存。TT 自带设备同步范围未验证。
+沿用 [文件接口](https://github.com/Darkatse/TauriTavern/blob/v2.5.1/src/tauri/main/routes/resource-routes.js)、分块读回校验与旧库标识。测试期间收到 TT 实机迁移成功反馈。TT 自带设备同步范围未验证。
 
-## 1.3.0-test.1 酒馆测试库
+## 1.3.0 酒馆资料库
 
-以本机 SillyTavern 1.18.0 源码为依据。public/scripts/user.js 的 currentUser、accountsEnabled 和 getCurrentUserHandle 与 src/endpoints/users-private.js 的 GET /api/users/me 核对当前账号。单用户模式的默认身份见 src/users.js 和 src/constants.js。公共扩展上下文的 accountStorage、getRequestHeaders 见 public/scripts/st-context.js。src/endpoints/files.js 定义 POST /api/files/upload 与 POST /api/files/verify，src/users.js 与 src/constants.js 定义账号文件读取路径 /user/files/。仅访问 momenttheatre-store-test1- 前缀的入口、版本与分块。浏览器模式沿用旧接口。
+以本机 SillyTavern 1.18.0 源码为依据。public/scripts/user.js 的 currentUser、accountsEnabled 和 getCurrentUserHandle 与 src/endpoints/users-private.js 的 GET /api/users/me 核对当前账号。单用户模式的默认身份见 src/users.js 和 src/constants.js。公共扩展上下文的 accountStorage、getRequestHeaders 见 public/scripts/st-context.js。src/endpoints/files.js 定义 POST /api/files/upload 与 POST /api/files/verify，src/users.js 与 src/constants.js 定义账号文件读取路径 /user/files/。仅访问 momenttheatre-store-test1- 前缀的入口、版本与分块。沿用测试版的文件名前缀，避免已迁入的资料被识别成空库。
 
-核对范围为源码和隔离 Chrome 模拟宿主。真实服务、移动端和低版本兼容性待验。账号检查和入口复核无法保证原子性，须串行使用，不同时接手。未开放文件清理。
+已核对源码并在隔离的 Chrome 中模拟宿主。不同部署和低版本仍需分别验证。账号和版本检查无法保证多端同时写入安全，请逐台编辑。酒馆历史文件暂不清理。
 
 核对基线：SillyTavern 官方仓库 **1.18.0 tag**，2026-09-20 再次读取版本源码核对。使用 `SillyTavern.getContext()`，没有引入 Tavern Helper API。
 
@@ -108,7 +112,7 @@ Horae 启用时，两种连接在实际请求前读取 `window.Horae.getLatestSt
 
 ## 1.0.4 生成与阅读行为
 
-首轮要求正文输出独立标题标记、小手机顶层 title、HTML 的 title；缺少标题时使用小请求根据作品拟题，不截取用户指令。标题不计入字数。补写按当前章节实际字数／条数推进，成功达到目标才标记完整；空回与可识别的传输故障最多连续重试两次，HTTP 429 等真实接口错误保留并暂停。无进展或单次 50 次请求保护时暂停，支持刷新后继续补足同一节。
+首次正文和 HTML 的标题随作品同次返回，小手机不拟题。自 1.3.2-test.1 起不再为漏标题额外请求。标题不计入字数。补写按当前章节实际字数／条数推进，成功达到目标才标记完整；空回与可识别的传输故障最多连续重试两次，HTTP 429 等真实接口错误保留并暂停。无进展或单次 50 次请求保护时暂停，支持刷新后继续补足同一节。
 
 未点击保存的作品依然写入本地草稿与备份，但不进入分类或按分类导出。生成和美化页面切换后保留已连接的阅读 iframe；公共图片／字体按需无凭据读取并缓存在独立 IndexedDB，不进入作品备份。缓存最多约 64 MB，有效期 7 天。跨域失败等情况仍使用原资源地址，不绕过资源服务器的访问控制。
 
