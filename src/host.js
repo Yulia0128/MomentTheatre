@@ -120,7 +120,7 @@ export class TavernHost {
       const account = async () => {
         if (!localTT() || !sameScope()) throw Error('TT 本机资料库已变化，请重新打开瞬息。');
       };
-      return { remote, account };
+      return { remote, account, lowMemory: globalThis.window.__TAURITAVERN_HOST__?.platform === 'ios' };
     }
     const account = async () => {
       const response = await remote.request('/api/users/me');

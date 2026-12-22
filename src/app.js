@@ -20,7 +20,6 @@ import { readerToken } from './regex-card.js';
 import { syncCharacterBooks } from './character-sources.js';
 import { ReaderAssets } from './reader-assets.js';
 import { defaultRegexSelection, selectedRegexRules, transformProse } from './preset-regex.js';
-import { generateTitle } from './story-title.js';
 import { parsePhoneReport, serializePhone, safeStickerUrl, editablePhoneText, savePhoneEdit, phoneSourceBlock, captureStickerSnapshot } from './phone-format.js';
 import { PROSE_PREVIEW_TITLE, PROSE_PREVIEW_CONTENT } from './theme-preview.js';
 import { VERSION, emptyState, modeLabel, clone, id, newStory, singleChapterStory, appendChapter, invalidateSummaries, filterStories, normalizeState } from './model.js';
@@ -615,7 +614,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
     const appearance = mode === 'phone' ? phoneAppearance(unfinished ? unfinished.phoneAppearance : settings.phoneAppearance) : undefined;
     const generation = { controller, partial: unfinished?.content || '', stream: settings.stream !== false, story: previousStory, instruction: unfinished?.instruction || (continuing ? previousStory.continuationDraft || '' : ''), conflict: false, appended: false, stage: '读取资料' };
     task = generation; launcher.classList.remove('complete'); launcher.classList.add('busy'); render();
-    // A late opt-out also covers retries, top-ups and the title request.
+    // A late opt-out also covers retries and top-ups.
     host.canInjectMemory = () => state.settings.autoInjectMemory !== false;
     host.onMainConflict = () => { generation.conflict = true; controller.abort(); };
     try {
@@ -669,10 +668,6 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
       if (mode !== 'html' && result.complete === false) {
         clearTimeout(noticeTimer); status.textContent = '';
         return;
-      }
-      if (needsTitle && !result.title) {
-        onPhase('正在拟定标题…');
-        try { generation.story.title = await generateTitle({ host, settings, snapshot, prompt, content: result.content, signal: controller.signal }); await persist(); } catch (error) { if (controller.signal.aborted) throw error; report(error, '标题生成'); }
       }
       if (controller.signal.aborted || disposed) throw new DOMException('已停止', 'AbortError');
       if (result.complete !== false && state.settings.generationSound !== false) void finishedSound.play();
@@ -1695,8 +1690,8 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
     });
   }
   async function trialStore(progress) {
-    const { remote, account } = await host.tavernFiles();
-    return new TavernStore(remote, { account, progress });
+    const { remote, account, lowMemory } = await host.tavernFiles();
+    return new TavernStore(remote, { account, progress, lowMemory });
   }
   function libraryCounts(data) {
     const chapters = data.stories.reduce((sum, story) => sum + story.chapters.length, 0);
@@ -1834,7 +1829,7 @@ export async function mount(host, { preview = false, stylesheet = null } = {}) {
         };
         const verified = cleanup && await server.load();
         const differences = cleanup && preference.read() !== 'migrated:' + source.receipt &&
-          !mergeTavernLibraries(verified, tavernState(snapshot, { migration: true })).report.unchanged;
+          !mergeTavernLibraries(verified, tavernState(snapshot, { migration: true, lowMemory: server.lowMemory }), server.equal).report.unchanged;
         if (!await confirmBackup(snapshot, cleanup, differences)) { pop.close(); return; }
         await check();
         if (cleanup) {

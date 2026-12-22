@@ -1,5 +1,9 @@
 # 酒馆原生接口与兼容范围
 
+## 1.3.2 · iOS TT 迁移
+
+仅在 TT 默认单用户环境且 __TAURITAVERN_HOST__.platform 为 ios 时启用。迁移逐块上传，资料库读取按顺序进行。保留校验和、完整回读、版本核对与跨设备文件格式。已有 iOS 版 TT 用户反馈测试版迁移成功。
+
 ## 1.3.0 · TauriTavern 本机资料库
 
 依据 [TT v2.5.1 宿主约定](https://github.com/Darkatse/TauriTavern/blob/v2.5.1/docs/FrontendHostContract.md) 和 `src/init.js`，同时检查 `__TAURI_RUNNING__` 与 `__TAURITAVERN__`。[设置服务](https://github.com/Darkatse/TauriTavern/blob/v2.5.1/src-tauri/crates/tt-application/src/services/settings_service.rs#L582) 关闭账户功能，[用户路由](https://github.com/Darkatse/TauriTavern/blob/v2.5.1/src/tauri/main/routes/user-routes.js) 缺少 GET /api/users/me。仅当 `src/scripts/user.js` 的 accountsEnabled 为 false 且 getCurrentUserHandle() 返回 default-user 时，TT 可在本机核对身份与原 accountStorage 资料库标识。其他环境保留远端校验，接口报错不降级。
@@ -108,7 +112,7 @@ Horae 启用时，两种连接在实际请求前读取 `window.Horae.getLatestSt
 
 ## 1.0.4 生成与阅读行为
 
-首轮要求正文输出独立标题标记、小手机顶层 title、HTML 的 title；缺少标题时使用小请求根据作品拟题，不截取用户指令。标题不计入字数。补写按当前章节实际字数／条数推进，成功达到目标才标记完整；空回与可识别的传输故障最多连续重试两次，HTTP 429 等真实接口错误保留并暂停。无进展或单次 50 次请求保护时暂停，支持刷新后继续补足同一节。
+首次正文和 HTML 的标题随作品同次返回，小手机不拟题。自 1.3.2 起不再为漏标题额外请求。标题不计入字数。补写按当前章节实际字数／条数推进，成功达到目标才标记完整；空回与可识别的传输故障最多连续重试两次，HTTP 429 等真实接口错误保留并暂停。无进展或单次 50 次请求保护时暂停，支持刷新后继续补足同一节。
 
 未点击保存的作品依然写入本地草稿与备份，但不进入分类或按分类导出。生成和美化页面切换后保留已连接的阅读 iframe；公共图片／字体按需无凭据读取并缓存在独立 IndexedDB，不进入作品备份。缓存最多约 64 MB，有效期 7 天。跨域失败等情况仍使用原资源地址，不绕过资源服务器的访问控制。
 
